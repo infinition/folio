@@ -1,0 +1,717 @@
+import AppKit
+import Combine
+import Darwin
+import Foundation
+import ServiceManagement
+
+public enum FolioTab: String, CaseIterable, Sendable {
+    case library
+    case discover
+    case settings
+}
+
+public enum LibraryFilter: String, CaseIterable, Sendable {
+    case all
+    case updates
+    case installed
+}
+
+public struct FolioBanner: Equatable, Sendable {
+    public let text: String
+    public let isError: Bool
+
+    public init(text: String, isError: Bool = false) {
+        self.text = text
+        self.isError = isError
+    }
+}
+
+@MainActor
+public final class FolioCoordinator: ObservableObject {
+    public static let shared = FolioCoordinator()
+
+    @Published public var settings: FolioSettings
+    @Published public var selectedTab: FolioTab = .library
+    @Published public var libraryFilter: LibraryFilter = .all
+    @Published public private(set) var repos: [TrackedRepo] = []
+    @Published public private(set) var discoveredRepos: [DiscoveredGitHubRepo] = []
+    @Published public private(set) var activeInstallStageByRepo: [String: InstallStage] = [:]
+    @Published public private(set) var isCheckingUpdates: Bool = false
+    @Published public private(set) var isDiscovering: Bool = false
+    @Published public private(set) var authSource: AuthSource = .none
+    @Published public private(set) var viewerLogin: String = ""
+    @Published public private(set) var lastCheckedAt: Date?
+    @Published public private(set) var selfFootprintBytes: UInt64 = 0
+    @Published public var statusBanner: FolioBanner?
+    @Published public var authBanner: FolioBanner?
+
+    private let settingsStore: SettingsStore
+    private let libraryStore: LibraryStore
+    private let tokenStore: KeychainTokenStore
+    private let releasesService: GitHubReleasesService
+    private let installerService: AppInstallerService
+    private let appScanner: LocalAppScanner
+    private let powerMonitor: PowerStateMonitor
+    private let isDemoMode: Bool
+
+    private var statusBarController: FolioStatusBarController?
+    private var checkTimer: DispatchSourceTimer?
+    private var isStarted = false
+    private var isPopoverOpen = false
+
+    public init(
+        settingsStore: SettingsStore = SettingsStore(),
+        libraryStore: LibraryStore = LibraryStore(),
+        tokenStore: KeychainTokenStore = KeychainTokenStore(),
+        releasesService: GitHubReleasesService = GitHubReleasesService(),
+        installerService: AppInstallerService = AppInstallerService(),
+        appScanner: LocalAppScanner = LocalAppScanner(),
+        isDemoMode: Bool = false
+    ) {
+        self.settingsStore = settingsStore
+        self.libraryStore = libraryStore
+        self.tokenStore = tokenStore
+        self.releasesService = releasesService
+        self.installerService = installerService
+        self.appScanner = appScanner
+        self.powerMonitor = PowerStateMonitor()
+        self.isDemoMode = isDemoMode
+
+        let loadedSettings = settingsStore.load()
+        self.settings = loadedSettings
+        self.repos = isDemoMode ? [] : libraryStore.load()
+
+        if !isDemoMode {
+            L10n.shared.setLanguage(loadedSettings.language)
+        }
+    }
+
+    public var updatesAvailableCount: Int {
+        repos.filter(\.hasUpdate).count
+    }
+
+    public func start() {
+        guard !isStarted, !isDemoMode else { return }
+        isStarted = true
+
+        syncLaunchAtLoginStateFromSystem()
+
+        powerMonitor.onPauseStateChanged = { [weak self] paused in
+            guard let self else { return }
+            if paused {
+                self.stopCheckTimer()
+            } else {
+                self.restartCheckTimer()
+            }
+        }
+        powerMonitor.start()
+
+        statusBarController = FolioStatusBarController(coordinator: self)
+        statusBarController?.install()
+
+        rescanLocalApps()
+        refreshFootprint()
+        restartCheckTimer()
+
+        Task {
+            await self.resolveAuthState()
+            if !self.repos.isEmpty {
+                await self.checkAllUpdates()
+            }
+        }
+    }
+
+    public func shutdown() {
+        stopCheckTimer()
+        powerMonitor.stop()
+        statusBarController?.uninstall()
+        statusBarController = nil
+        isStarted = false
+    }
+
+    public func setPopoverOpen(_ open: Bool) {
+        guard isPopoverOpen != open else { return }
+        isPopoverOpen = open
+        if open {
+            rescanLocalApps()
+            refreshFootprint()
+        } else {
+            // Release discovered list when popover closes to keep resting footprint minimal.
+            discoveredRepos = []
+        }
+    }
+
+    // MARK: - Local App Detection
+
+    public func rescanLocalApps() {
+        guard !isDemoMode else { return }
+        let installed = appScanner.scanInstalledApps()
+        var changed = false
+        var updated = repos
+
+        for idx in updated.indices {
+            if let match = appScanner.matchRepo(updated[idx], against: installed) {
+                if updated[idx].installedAppPath != match.path
+                    || updated[idx].installedVersion != match.version
+                    || updated[idx].installedBundleID != match.bundleIdentifier {
+                    updated[idx].installedAppPath = match.path
+                    updated[idx].installedVersion = match.version
+                    updated[idx].installedBundleID = match.bundleIdentifier
+                    if updated[idx].displayName.lowercased() == updated[idx].repo.lowercased() {
+                        updated[idx].displayName = match.name
+                    }
+                    changed = true
+                }
+            } else if updated[idx].installedAppPath != nil {
+                updated[idx].installedAppPath = nil
+                updated[idx].installedVersion = nil
+                changed = true
+            }
+        }
+
+        if changed {
+            repos = sortRepos(updated)
+            libraryStore.save(repos)
+        }
+        statusBarController?.updateAppearance()
+    }
+
+    // MARK: - Library Management
+
+    public func addRepo(rawInput: String) async {
+        guard !isDemoMode else { return }
+        guard let slug = RepoSlug.parse(rawInput) else {
+            statusBanner = FolioBanner(text: L10n.shared.t("library.invalid_repo"), isError: true)
+            return
+        }
+
+        if repos.contains(where: { $0.id == slug.normalizedKey }) {
+            statusBanner = FolioBanner(text: L10n.shared.t("library.already_tracked", ["repo": slug.fullName]))
+            return
+        }
+
+        statusBanner = nil
+        var newRepo = TrackedRepo(owner: slug.owner, repo: slug.repo)
+        let installed = appScanner.scanInstalledApps()
+        if let match = appScanner.matchRepo(newRepo, against: installed) {
+            newRepo.installedAppPath = match.path
+            newRepo.installedVersion = match.version
+            newRepo.installedBundleID = match.bundleIdentifier
+            newRepo.displayName = match.name
+        }
+
+        let token = await resolveTokenOffMain()
+        do {
+            let fetched = try await releasesService.fetchLatestRelease(
+                owner: slug.owner,
+                repo: slug.repo,
+                includePreReleases: settings.includePreReleases,
+                eTag: nil,
+                token: token
+            )
+            applyFetchResult(fetched, to: &newRepo)
+            // Re-match local app now that asset filename hint is available
+            if newRepo.installedAppPath == nil, let match = appScanner.matchRepo(newRepo, against: installed) {
+                newRepo.installedAppPath = match.path
+                newRepo.installedVersion = match.version
+                newRepo.installedBundleID = match.bundleIdentifier
+                newRepo.displayName = match.name
+            }
+            repos = sortRepos(repos + [newRepo])
+            libraryStore.save(repos)
+            statusBarController?.updateAppearance()
+            statusBanner = FolioBanner(text: L10n.shared.t("library.added", ["repo": slug.fullName]))
+        } catch {
+            statusBanner = FolioBanner(
+                text: L10n.shared.t("library.add_failed", ["repo": slug.fullName, "error": error.localizedDescription]),
+                isError: true
+            )
+        }
+    }
+
+    public func addDiscoveredRepo(_ item: DiscoveredGitHubRepo, installImmediately: Bool = false) async {
+        guard !isDemoMode else { return }
+        if !repos.contains(where: { $0.id == item.id }) {
+            var entry = TrackedRepo(
+                owner: item.owner,
+                repo: item.repo,
+                displayName: item.repo,
+                latestVersion: VersionComparator.normalize(item.latestTag),
+                latestTag: item.latestTag,
+                latestReleaseNotes: item.releaseNotes,
+                latestPublishedAt: item.publishedAt,
+                latestHTMLURL: item.htmlURL,
+                latestAsset: item.asset,
+                checksumAsset: item.checksumAsset,
+                lastCheckedAt: Date()
+            )
+            let installed = appScanner.scanInstalledApps()
+            if let match = appScanner.matchRepo(entry, against: installed) {
+                entry.installedAppPath = match.path
+                entry.installedVersion = match.version
+                entry.installedBundleID = match.bundleIdentifier
+                entry.displayName = match.name
+            }
+            repos = sortRepos(repos + [entry])
+            libraryStore.save(repos)
+            statusBarController?.updateAppearance()
+        }
+
+        if installImmediately, let tracked = repos.first(where: { $0.id == item.id }) {
+            selectedTab = .library
+            await installOrUpdate(tracked)
+        }
+    }
+
+    public func removeRepo(_ repo: TrackedRepo) {
+        repos.removeAll { $0.id == repo.id }
+        if !isDemoMode {
+            libraryStore.save(repos)
+        }
+        statusBarController?.updateAppearance()
+    }
+
+    public func checkAllUpdates() async {
+        guard !isDemoMode, !isCheckingUpdates else { return }
+        isCheckingUpdates = true
+        statusBanner = nil
+
+        let installed = appScanner.scanInstalledApps()
+        let token = await resolveTokenOffMain()
+        let currentRepos = repos
+        let includePre = settings.includePreReleases
+
+        var updatedList: [TrackedRepo] = []
+        updatedList.reserveCapacity(currentRepos.count)
+
+        for var repo in currentRepos {
+            if let match = appScanner.matchRepo(repo, against: installed) {
+                repo.installedAppPath = match.path
+                repo.installedVersion = match.version
+                repo.installedBundleID = match.bundleIdentifier
+            } else {
+                repo.installedAppPath = nil
+                repo.installedVersion = nil
+            }
+
+            do {
+                let result = try await releasesService.fetchLatestRelease(
+                    owner: repo.owner,
+                    repo: repo.repo,
+                    includePreReleases: includePre,
+                    eTag: repo.eTag,
+                    token: token
+                )
+                applyFetchResult(result, to: &repo)
+                repo.lastError = nil
+            } catch {
+                repo.lastError = error.localizedDescription
+            }
+
+            updatedList.append(repo)
+        }
+
+        repos = sortRepos(updatedList)
+        lastCheckedAt = Date()
+        libraryStore.save(repos)
+        isCheckingUpdates = false
+        refreshFootprint()
+        statusBarController?.updateAppearance()
+    }
+
+    public func discoverMyGitHubApps() async {
+        guard !isDemoMode, !isDiscovering else { return }
+        isDiscovering = true
+        statusBanner = nil
+
+        let cred = await Task.detached(priority: .userInitiated) { [tokenStore] in
+            tokenStore.resolveCredential()
+        }.value
+
+        guard let cred else {
+            authSource = .none
+            isDiscovering = false
+            statusBanner = FolioBanner(text: L10n.shared.t("discover.auth_needed"), isError: true)
+            return
+        }
+
+        authSource = cred.source
+        let installed = appScanner.scanInstalledApps()
+        do {
+            let result = try await releasesService.discoverUserMacOSRepos(token: cred.token, installedApps: installed)
+            viewerLogin = result.viewerLogin
+            discoveredRepos = result.repos
+        } catch {
+            statusBanner = FolioBanner(
+                text: L10n.shared.t("discover.error", ["error": error.localizedDescription]),
+                isError: true
+            )
+        }
+
+        isDiscovering = false
+    }
+
+    // MARK: - One-Click Install & Update
+
+    public func installOrUpdate(_ repo: TrackedRepo) async {
+        guard !isDemoMode, activeInstallStageByRepo[repo.id] == nil else { return }
+        guard let asset = repo.latestAsset else {
+            statusBanner = FolioBanner(text: L10n.shared.t("install.no_asset", ["repo": repo.displayName]), isError: true)
+            return
+        }
+
+        statusBanner = nil
+        activeInstallStageByRepo[repo.id] = .downloading
+        let token = await resolveTokenOffMain()
+        let repoID = repo.id
+
+        do {
+            let outcome = try await installerService.install(
+                asset: asset,
+                checksumAsset: repo.checksumAsset,
+                token: token,
+                verifyChecksums: settings.verifyChecksums,
+                clearQuarantine: settings.clearQuarantineOnInstall,
+                relaunchIfRunning: settings.relaunchRunningAppOnUpdate
+            ) { [weak self] stage in
+                Task { @MainActor in
+                    self?.activeInstallStageByRepo[repoID] = stage
+                }
+            }
+
+            if let idx = repos.firstIndex(where: { $0.id == repoID }) {
+                repos[idx].installedAppPath = outcome.installedAppPath
+                repos[idx].installedBundleID = outcome.bundleIdentifier
+                repos[idx].installedVersion = outcome.installedVersion
+                repos[idx].displayName = outcome.appName
+                repos[idx].expectedAppName = outcome.appName
+                repos[idx].lastError = nil
+                repos = sortRepos(repos)
+                libraryStore.save(repos)
+            }
+
+            activeInstallStageByRepo.removeValue(forKey: repoID)
+            statusBarController?.updateAppearance()
+            statusBanner = FolioBanner(
+                text: L10n.shared.t("install.success", [
+                    "name": outcome.appName,
+                    "version": outcome.installedVersion
+                ])
+            )
+        } catch {
+            activeInstallStageByRepo.removeValue(forKey: repoID)
+            statusBanner = FolioBanner(
+                text: L10n.shared.t("install.failed", [
+                    "name": repo.displayName,
+                    "error": error.localizedDescription
+                ]),
+                isError: true
+            )
+        }
+    }
+
+    public func installAllUpdates() async {
+        let pending = repos.filter(\.hasUpdate)
+        for repo in pending {
+            await installOrUpdate(repo)
+        }
+    }
+
+    // MARK: - App Actions
+
+    public func openInstalledApp(_ repo: TrackedRepo) {
+        guard let path = repo.installedAppPath, FileManager.default.fileExists(atPath: path) else { return }
+        let url = URL(fileURLWithPath: path)
+        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { _, _ in }
+    }
+
+    public func revealInFinder(_ repo: TrackedRepo) {
+        guard let path = repo.installedAppPath, FileManager.default.fileExists(atPath: path) else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+    }
+
+    public func openReleasePage(_ repo: TrackedRepo) {
+        let fallback = "https://github.com/\(repo.owner)/\(repo.repo)/releases"
+        if let url = URL(string: repo.latestHTMLURL ?? fallback) {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    // MARK: - Auth Management
+
+    public func saveKeychainToken(_ token: String) {
+        guard tokenStore.saveKeychainToken(token) else { return }
+        authBanner = FolioBanner(text: L10n.shared.t("auth.token_saved"))
+        Task { await self.resolveAuthState() }
+    }
+
+    public func clearKeychainToken() {
+        tokenStore.deleteKeychainToken()
+        authBanner = FolioBanner(text: L10n.shared.t("auth.token_cleared"))
+        Task { await self.resolveAuthState() }
+    }
+
+    public func detectGHCLI() {
+        Task {
+            let found = await Task.detached(priority: .userInitiated) { [tokenStore] in
+                tokenStore.readGHCLIToken() != nil
+            }.value
+            if found {
+                self.authBanner = FolioBanner(text: L10n.shared.t("auth.gh_found"))
+                await self.resolveAuthState()
+            } else {
+                self.authBanner = FolioBanner(text: L10n.shared.t("auth.gh_not_found"), isError: true)
+            }
+        }
+    }
+
+    private func resolveAuthState() async {
+        let cred = await Task.detached(priority: .userInitiated) { [tokenStore] in
+            tokenStore.resolveCredential()
+        }.value
+
+        guard let cred else {
+            authSource = .none
+            viewerLogin = ""
+            return
+        }
+        authSource = cred.source
+        if let login = try? await releasesService.fetchViewerLogin(token: cred.token) {
+            viewerLogin = login
+        }
+    }
+
+    private func resolveTokenOffMain() async -> String? {
+        await Task.detached(priority: .userInitiated) { [tokenStore] in
+            tokenStore.resolveCredential()?.token
+        }.value
+    }
+
+    // MARK: - Settings
+
+    public func updateSettings(_ mutate: (inout FolioSettings) -> Void) {
+        var next = settings
+        mutate(&next)
+
+        let intervalChanged = next.checkIntervalHours != settings.checkIntervalHours
+        let languageChanged = next.language != settings.language
+        let loginChanged = next.launchAtLogin != settings.launchAtLogin
+        let preReleaseChanged = next.includePreReleases != settings.includePreReleases
+
+        settings = next
+        settingsStore.save(next)
+
+        if languageChanged {
+            L10n.shared.setLanguage(next.language)
+        }
+        if loginChanged {
+            applyLaunchAtLogin(next.launchAtLogin)
+        }
+        if intervalChanged && isStarted && !powerMonitor.shouldPause {
+            restartCheckTimer()
+        }
+        if preReleaseChanged && !repos.isEmpty {
+            // Clear cached ETags when switching pre-release channel
+            repos = repos.map { var r = $0; r.eTag = nil; return r }
+            libraryStore.save(repos)
+            Task { await self.checkAllUpdates() }
+        }
+    }
+
+    public func quitApplication() {
+        NSApp.terminate(nil)
+    }
+
+    // MARK: - Helpers
+
+    private func applyFetchResult(_ result: ReleaseFetchResult, to repo: inout TrackedRepo) {
+        repo.lastCheckedAt = Date()
+        if let eTag = result.eTag {
+            repo.eTag = eTag
+        }
+        guard !result.notModified else { return }
+        repo.latestTag = result.tagName
+        repo.latestVersion = result.version
+        repo.latestReleaseNotes = result.releaseNotes
+        repo.latestPublishedAt = result.publishedAt
+        repo.latestHTMLURL = result.htmlURL
+        repo.latestAsset = result.macAsset
+        repo.checksumAsset = result.checksumAsset
+    }
+
+    private func sortRepos(_ list: [TrackedRepo]) -> [TrackedRepo] {
+        list.sorted { lhs, rhs in
+            if lhs.hasUpdate != rhs.hasUpdate { return lhs.hasUpdate }
+            let lhsInstalled = lhs.installedAppPath != nil
+            let rhsInstalled = rhs.installedAppPath != nil
+            if lhsInstalled != rhsInstalled { return lhsInstalled }
+            return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
+        }
+    }
+
+    private func refreshFootprint() {
+        guard !isDemoMode else { return }
+        var rusage = rusage_info_v4()
+        let result = withUnsafeMutablePointer(to: &rusage) { ptr -> Int32 in
+            ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { rusagePtr in
+                proc_pid_rusage(getpid(), RUSAGE_INFO_V4, rusagePtr)
+            }
+        }
+        if result == 0 {
+            selfFootprintBytes = rusage.ri_phys_footprint
+        }
+    }
+
+    private func restartCheckTimer() {
+        stopCheckTimer()
+        let hours = settings.checkIntervalHours
+        guard hours > 0 else { return }
+        let seconds = hours * 3600
+        let leewaySeconds = min(1800, max(60, seconds / 10))
+
+        let source = DispatchSource.makeTimerSource(queue: .main)
+        source.schedule(
+            deadline: .now() + .seconds(seconds),
+            repeating: .seconds(seconds),
+            leeway: .seconds(leewaySeconds)
+        )
+        source.setEventHandler { [weak self] in
+            Task { @MainActor in
+                await self?.checkAllUpdates()
+            }
+        }
+        source.resume()
+        checkTimer = source
+    }
+
+    private func stopCheckTimer() {
+        checkTimer?.cancel()
+        checkTimer = nil
+    }
+
+    private func syncLaunchAtLoginStateFromSystem() {
+        guard Bundle.main.bundleURL.pathExtension == "app" else { return }
+        let enabled = SMAppService.mainApp.status == .enabled
+        if settings.launchAtLogin != enabled {
+            settings.launchAtLogin = enabled
+            settingsStore.save(settings)
+        }
+    }
+
+    private func applyLaunchAtLogin(_ enabled: Bool) {
+        guard Bundle.main.bundleURL.pathExtension == "app" else { return }
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+        } catch {
+            let actual = SMAppService.mainApp.status == .enabled
+            if settings.launchAtLogin != actual {
+                settings.launchAtLogin = actual
+                settingsStore.save(settings)
+            }
+        }
+    }
+
+    // MARK: - Clean Synthetic Demo Fixture (Zero Personal Data / Zero Tokens)
+
+    public static func makeDemoCoordinator(tab: FolioTab = .library) -> FolioCoordinator {
+        let suite = "com.infinition.Folio.demo.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite) ?? .standard
+        let store = SettingsStore(defaults: defaults, storageKey: "demo")
+        let coord = FolioCoordinator(settingsStore: store, isDemoMode: true)
+        coord.selectedTab = tab
+        coord.authSource = .ghCLI
+        coord.viewerLogin = "devuser"
+        coord.lastCheckedAt = Date().addingTimeInterval(-300)
+        coord.selfFootprintBytes = 15 * 1_048_576
+
+        let now = Date()
+        coord.repos = [
+            TrackedRepo(
+                owner: "devuser",
+                repo: "Headroom",
+                displayName: "Headroom",
+                installedAppPath: "/Applications/Headroom.app",
+                installedVersion: "1.0.1",
+                latestVersion: "1.1.0",
+                latestTag: "v1.1.0",
+                latestReleaseNotes: "Adds one-click Game Mode and compact vertical memory gauge.",
+                latestPublishedAt: now.addingTimeInterval(-3600),
+                latestHTMLURL: "https://github.com/devuser/Headroom/releases/tag/v1.1.0",
+                latestAsset: ReleaseAssetInfo(name: "Headroom-1.1.0-macos-arm64.zip", downloadURL: "https://example.com/headroom.zip", sizeBytes: 4_200_000, kind: .zip),
+                checksumAsset: ReleaseAssetInfo(name: "checksums-sha256.txt", downloadURL: "https://example.com/sums.txt", sizeBytes: 256, kind: .checksums)
+            ),
+            TrackedRepo(
+                owner: "devuser",
+                repo: "TuckBar",
+                displayName: "TuckBar",
+                installedAppPath: "/Applications/TuckBar.app",
+                installedVersion: "1.1.0",
+                latestVersion: "1.1.0",
+                latestTag: "v1.1.0",
+                latestPublishedAt: now.addingTimeInterval(-86_400),
+                latestHTMLURL: "https://github.com/devuser/TuckBar/releases/tag/v1.1.0",
+                latestAsset: ReleaseAssetInfo(name: "TuckBar-1.1.0-macos-arm64.zip", downloadURL: "https://example.com/tuckbar.zip", sizeBytes: 2_800_000, kind: .zip)
+            ),
+            TrackedRepo(
+                owner: "devuser",
+                repo: "Nook",
+                displayName: "Nook",
+                installedAppPath: "/Applications/Nook.app",
+                installedVersion: "1.0.0",
+                latestVersion: "1.0.1",
+                latestTag: "v1.0.1",
+                latestReleaseNotes: "Adds individual and global repository folder collapse controls.",
+                latestPublishedAt: now.addingTimeInterval(-7200),
+                latestHTMLURL: "https://github.com/devuser/Nook/releases/tag/v1.0.1",
+                latestAsset: ReleaseAssetInfo(name: "Nook-1.0.1-macos-arm64.dmg", downloadURL: "https://example.com/nook.dmg", sizeBytes: 3_500_000, kind: .dmg)
+            ),
+            TrackedRepo(
+                owner: "community",
+                repo: "QuickClip",
+                displayName: "QuickClip",
+                installedAppPath: nil,
+                installedVersion: nil,
+                latestVersion: "2.3.0",
+                latestTag: "v2.3.0",
+                latestPublishedAt: now.addingTimeInterval(-172_800),
+                latestHTMLURL: "https://github.com/community/QuickClip/releases/tag/v2.3.0",
+                latestAsset: ReleaseAssetInfo(name: "QuickClip-2.3.0-universal.dmg", downloadURL: "https://example.com/quickclip.dmg", sizeBytes: 6_100_000, kind: .dmg)
+            )
+        ]
+
+        coord.discoveredRepos = [
+            DiscoveredGitHubRepo(
+                owner: "devuser",
+                repo: "Headroom",
+                description: "Apple Silicon unified memory and VRAM monitor",
+                latestTag: "v1.1.0",
+                asset: ReleaseAssetInfo(name: "Headroom-1.1.0-macos-arm64.zip", downloadURL: "https://example.com/headroom.zip", sizeBytes: 4_200_000, kind: .zip),
+                checksumAsset: nil,
+                publishedAt: now.addingTimeInterval(-3600),
+                htmlURL: "https://github.com/devuser/Headroom/releases/tag/v1.1.0",
+                releaseNotes: nil,
+                isInstalledLocally: true,
+                installedVersion: "1.0.1"
+            ),
+            DiscoveredGitHubRepo(
+                owner: "devuser",
+                repo: "LiveFrame",
+                description: "Hover video preview utility for macOS",
+                latestTag: "v1.2.0",
+                asset: ReleaseAssetInfo(name: "LiveFrame-1.2.0-macos-arm64.dmg", downloadURL: "https://example.com/liveframe.dmg", sizeBytes: 5_100_000, kind: .dmg),
+                checksumAsset: nil,
+                publishedAt: now.addingTimeInterval(-43_200),
+                htmlURL: "https://github.com/devuser/LiveFrame/releases/tag/v1.2.0",
+                releaseNotes: nil,
+                isInstalledLocally: true,
+                installedVersion: "1.2.0"
+            )
+        ]
+
+        return coord
+    }
+}

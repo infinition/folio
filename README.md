@@ -1,0 +1,151 @@
+<div align="center">
+
+<img src=".github/folio.png" alt="Folio" width="160">
+
+# Folio
+
+**Lightweight native macOS menu bar library for apps distributed via GitHub Releases. Track local versions, spot new releases with a clean badge, and install or update in one click with SHA-256 verification and automatic quarantine cleanup.**
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+![macOS 14+](https://img.shields.io/badge/macOS-14%2B-000000?logo=apple)
+![Swift 6](https://img.shields.io/badge/Swift-6-F05138?logo=swift&logoColor=white)
+[![CI](https://github.com/infinition/folio/actions/workflows/ci.yml/badge.svg)](https://github.com/infinition/folio/actions/workflows/ci.yml)
+[![Release](https://github.com/infinition/folio/releases/latest)](https://github.com/infinition/folio/releases)
+
+[English](#english) | [Français](#francais)
+
+</div>
+
+---
+
+<a name="english"></a>
+
+## English
+
+Managing open-source macOS apps published on GitHub Releases normally means checking repositories by hand, downloading `.dmg` or `.zip` packages, dragging `.app` bundles into `/Applications`, and running `xattr -cr` on ad-hoc signed builds every single time.
+
+Folio keeps a single unobtrusive icon in your menu bar and centralizes your own GitHub macOS apps alongside any third-party `owner/repo` into one visual library. When a new macOS release is published, a compact badge appears and you can update in one click.
+
+<div align="center">
+<img src="docs/screenshots/popover_library.png" alt="Folio GitHub macOS app library" width="330">
+&nbsp;&nbsp;
+<img src="docs/screenshots/popover_discover.png" alt="Folio GitHub repository discovery" width="330">
+</div>
+
+<p align="center"><i>Visual app library with local vs latest version badges and one-click updates (left), plus one-click discovery of your own GitHub macOS releases (right).</i></p>
+
+### Features
+
+- **Visual GitHub app library**: add any public or private repository (`owner/repo` or GitHub URL). Folio reads the installed version directly from `/Applications/<App>.app/Contents/Info.plist`, displays the real app icon, and highlights available updates with a red badge on the menu bar icon and card.
+- **One-click install and update**: automatically picks the best macOS package for your architecture (`arm64` / `universal` / `x86_64`, `.zip` or `.dmg`), verifies `SHA-256` against `checksums-sha256.txt` when provided, extracts or mounts cleanly, gracefully closes running instances before replacing in `/Applications`, clears quarantine (`xattr -cr`) for ad-hoc builds, and optionally relaunches the updated app.
+- **One-click GitHub account discovery**: optionally connect your GitHub account via `gh CLI` or a Personal Access Token stored securely in the macOS Keychain to scan your repositories with macOS releases in a single GraphQL request. Public repositories work with zero authentication.
+- **ETag-cached update checks**: uses `If-None-Match` conditional headers so unchanged releases return `304 Not Modified` without consuming GitHub API quota.
+- **Zero-clutter native design**: pure AppKit `NSStatusBarButton` with lazy SwiftUI popover teardown, coalesced check timer (`Manual`, `3 h`, `6 h`, `12 h`, `24 h`), sleep/lock pause, Launch at Login (`SMAppService`), and bilingual English and French interface (`locales/en.json`, `locales/fr.json`).
+
+### Resource Efficiency
+
+| Mechanism | Behavior |
+| :--- | :--- |
+| **Pure AppKit menu bar** | Native `NSStatusBarButton` and `NSMenu` with zero SwiftUI views retained while closed. |
+| **Lazy popover teardown** | The `NSHostingController` and discovery list are released as soon as the popover closes. |
+| **On-demand local scan** | `/Applications` is scanned only when opening the library or checking updates (zero FSEvents watchers). |
+| **Coalesced ETag timer** | Single spaced timer (default 6 hours) with 10% leeway and automatic pause during display sleep, system sleep, or screen lock. |
+| **No token leaks** | GitHub tokens live strictly in macOS Keychain or in-memory `gh auth token` output, never written to JSON or logs. |
+
+<div align="center">
+<img src="docs/screenshots/popover_settings.png" alt="Folio settings" width="330">
+</div>
+
+<p align="center"><i>Check frequency, quarantine cleanup, SHA-256 verification, optional GitHub authentication, and live self-footprint display.</i></p>
+
+### Installation (macOS 14+)
+
+1. Download the latest `Folio-x.y.z-macos-arm64.dmg` (or `.zip`) from the [Releases](https://github.com/infinition/folio/releases) page.
+2. Drag `Folio.app` into `/Applications`.
+3. Because open-source release builds are ad-hoc signed without a paid Apple Developer certificate, clear the macOS quarantine attribute once in Terminal:
+   ```bash
+   xattr -cr /Applications/Folio.app
+   ```
+4. Launch `Folio.app`. No Accessibility, Screen Recording, or Full Disk Access permissions are required.
+
+### Build from source
+
+Requires macOS 14+ and Xcode Command Line Tools (`swift` 6+).
+
+```bash
+git clone https://github.com/infinition/folio.git
+cd folio
+swift test
+./scripts/build_app.sh --install
+open /Applications/Folio.app
+```
+
+To package a distributable `.dmg`, `.zip`, and SHA-256 checksums:
+
+```bash
+./scripts/build_app.sh --dmg
+```
+
+### Architecture
+
+- `Sources/FolioCore/Models`: persisted preferences (`FolioSettings`), tracked repository models (`TrackedRepo`, `RepoSlug`), and semantic version comparator (`VersionComparator`).
+- `Sources/FolioCore/Services`: `ReleaseAssetSelector` (architecture scoring and SHA-256 parser), `LocalAppScanner` (`/Applications` Info.plist reader), `GitHubReleasesService` (ETag REST + GraphQL discovery), `AppInstallerService` (download, CryptoKit SHA-256 verification, `ditto`/`hdiutil` extraction, `xattr -cr`, graceful stop/relaunch), `KeychainTokenStore`, and `LibraryStore`.
+- `Sources/FolioCore/Engine`: `PowerStateMonitor` and `FolioCoordinator`.
+- `Sources/FolioCore/UI`: native AppKit `FolioStatusBarController` and lazy SwiftUI `FolioPopoverView`.
+- `Sources/FolioCore/Localization` & `locales/`: externalized `en.json` and `fr.json` tables with unit-tested parity.
+
+### Legal Notice
+
+Folio is an independent open-source project licensed under the [MIT License](LICENSE). It is not affiliated with, endorsed by, or sponsored by Apple Inc. or GitHub, Inc. macOS is a trademark of Apple Inc. GitHub is a trademark of GitHub, Inc.
+
+---
+
+<a name="francais"></a>
+
+## Français
+
+Gérer ses applications macOS open source distribuées via GitHub Releases oblige habituellement à surveiller les dépôts à la main, télécharger le `.dmg` ou `.zip`, copier le `.app` dans `/Applications`, puis relancer `xattr -cr` sur chaque build signé en ad-hoc.
+
+Folio place une icône discrète dans la barre des menus et centralise vos propres applications macOS GitHub ainsi que n'importe quel dépôt tiers `owner/repo` dans une bibliothèque visuelle. Dès qu'une nouvelle release macOS est publiée, un badge discret s'affiche et la mise à jour se fait en un clic.
+
+### Fonctionnalités
+
+- **Bibliothèque visuelle GitHub** : ajoutez n'importe quel dépôt public ou privé (`owner/repo` ou URL GitHub). Folio lit directement la version installée dans `/Applications/<App>.app/Contents/Info.plist`, affiche la vraie icône de l'app et signale les mises à jour par un badge rouge sur la barre des menus et la carte.
+- **Installation et mise à jour en un clic** : sélectionne automatiquement le meilleur paquet macOS pour votre architecture (`arm64` / `universal` / `x86_64`, `.zip` ou `.dmg`), vérifie le `SHA-256` via `checksums-sha256.txt` s'il est présent, extrait ou monte proprement l'archive, ferme proprement l'app si elle tourne avant de remplacer `/Applications/<App>.app`, retire la quarantaine (`xattr -cr`) pour les builds ad-hoc et relance automatiquement l'app si elle était ouverte.
+- **Découverte en un clic de vos dépôts GitHub** : connectez en option votre compte via `gh CLI` ou un Personal Access Token stocké dans le Trousseau macOS pour lister vos dépôts publiant des releases macOS en une seule requête GraphQL. Les dépôts publics fonctionnent sans aucun token.
+- **Vérifications économes avec ETag** : utilise les en-têtes conditionnels `If-None-Match` (`304 Not Modified`) pour ne pas consommer le quota GitHub quand rien n'a changé.
+- **Design natif sobre** : `NSStatusBarButton` AppKit pur, libération immédiate du popover SwiftUI à la fermeture, vérification espacée (`Manuel`, `3 h`, `6 h`, `12 h`, `24 h`), pause sur veille/verrouillage, lancement au démarrage (`SMAppService`) et interface complète français et anglais (`locales/fr.json`, `locales/en.json`).
+
+### Sobriété et efficacité
+
+| Mécanisme | Comportement |
+| :--- | :--- |
+| **Barre des menus AppKit pure** | `NSStatusBarButton` et `NSMenu` natifs, aucune vue SwiftUI conservée au repos. |
+| **Libération à la fermeture** | Le `NSHostingController` et la liste de découverte sont libérés dès la fermeture du popover. |
+| **Scan local à la demande** | `/Applications` n'est lu qu'à l'ouverture de la bibliothèque ou lors d'une vérification (zéro watcher continu). |
+| **Timer ETag espacé** | Un seul timer (6 h par défaut) avec 10 % de tolérance et mise en pause automatique en veille ou écran verrouillé. |
+| **Zéro fuite de token** | Les tokens GitHub restent strictement dans le Trousseau macOS ou en mémoire (`gh auth token`), jamais écrits en clair. |
+
+### Installation (macOS 14+)
+
+1. Téléchargez `Folio-x.y.z-macos-arm64.dmg` (ou `.zip`) depuis la page [Releases](https://github.com/infinition/folio/releases).
+2. Glissez `Folio.app` dans `/Applications`.
+3. L'application open source étant signée en ad-hoc sans certificat Apple Developer payant, retirez l'attribut de quarantaine macOS une seule fois dans le Terminal :
+   ```bash
+   xattr -cr /Applications/Folio.app
+   ```
+4. Lancez `Folio.app`. Aucune autorisation Accessibilité, Enregistrement d'écran ou Accès complet au disque n'est requise.
+
+### Compiler depuis les sources
+
+```bash
+git clone https://github.com/infinition/folio.git
+cd folio
+swift test
+./scripts/build_app.sh --install
+open /Applications/Folio.app
+```
+
+### Mention légale
+
+Folio est un projet open source indépendant sous [licence MIT](LICENSE). Il n'est ni affilié, ni approuvé, ni sponsorisé par Apple Inc. ni GitHub, Inc. macOS est une marque déposée d'Apple Inc. GitHub est une marque déposée de GitHub, Inc.
