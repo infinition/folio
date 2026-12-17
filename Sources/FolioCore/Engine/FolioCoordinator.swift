@@ -34,6 +34,7 @@ public final class FolioCoordinator: ObservableObject {
     @Published public var selectedTab: FolioTab = .library
     @Published public var libraryFilter: LibraryFilter = .all
     @Published public private(set) var repos: [TrackedRepo] = []
+    @Published public private(set) var runningAppIdentifiers: Set<String> = []
     @Published public private(set) var discoveredRepos: [DiscoveredGitHubRepo] = []
     @Published public private(set) var activeInstallStageByRepo: [String: InstallStage] = [:]
     @Published public private(set) var isCheckingUpdates: Bool = false
@@ -56,6 +57,7 @@ public final class FolioCoordinator: ObservableObject {
 
     private var statusBarController: FolioStatusBarController?
     private var checkTimer: DispatchSourceTimer?
+    private var workspaceObservers: [NSObjectProtocol] = []
     private var isStarted = false
     private var isPopoverOpen = false
 
@@ -95,6 +97,13 @@ public final class FolioCoordinator: ObservableObject {
         isStarted = true
 
         syncLaunchAtLoginStateFromSystem()
+        refreshRunningApps()
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
+            workspaceObservers.append(workspaceCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.refreshRunningApps() }
+            })
+        }
 
         powerMonitor.onPauseStateChanged = { [weak self] paused in
             guard let self else { return }
@@ -124,6 +133,10 @@ public final class FolioCoordinator: ObservableObject {
     public func shutdown() {
         stopCheckTimer()
         powerMonitor.stop()
+        for observer in workspaceObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+        workspaceObservers.removeAll()
         statusBarController?.uninstall()
         statusBarController = nil
         isStarted = false
@@ -145,6 +158,7 @@ public final class FolioCoordinator: ObservableObject {
 
     public func rescanLocalApps() {
         guard !isDemoMode else { return }
+        refreshRunningApps()
         let installed = appScanner.scanInstalledApps()
         var changed = false
         var updated = repos
@@ -174,6 +188,29 @@ public final class FolioCoordinator: ObservableObject {
             libraryStore.save(repos)
         }
         statusBarController?.updateAppearance()
+    }
+
+    public func isRunning(_ repo: TrackedRepo) -> Bool {
+        if let bundleID = repo.installedBundleID?.lowercased(), runningAppIdentifiers.contains(bundleID) {
+            return true
+        }
+        if let path = repo.installedAppPath {
+            return runningAppIdentifiers.contains(URL(fileURLWithPath: path).standardizedFileURL.path)
+        }
+        return false
+    }
+
+    private func refreshRunningApps() {
+        var identifiers = Set<String>()
+        for app in NSWorkspace.shared.runningApplications {
+            if let bundleID = app.bundleIdentifier?.lowercased() {
+                identifiers.insert(bundleID)
+            }
+            if let bundleURL = app.bundleURL {
+                identifiers.insert(bundleURL.standardizedFileURL.path)
+            }
+        }
+        runningAppIdentifiers = identifiers
     }
 
     // MARK: - Library Management

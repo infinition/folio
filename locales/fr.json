@@ -39,6 +39,8 @@
   "status.update_badge": "MàJ",
   "status.up_to_date": "À jour",
   "status.not_installed": "Non installée",
+  "status.running": "En cours",
+  "status.not_running": "Arrêtée",
   "status.no_mac_asset": "Aucun pkg macOS",
   "status.latest_only": "Dernière {version}",
 

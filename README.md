@@ -36,11 +36,12 @@ Folio keeps a single unobtrusive icon in your menu bar and centralizes your own 
 
 ### Features
 
-- **Visual GitHub app library**: add any public or private repository (`owner/repo` or GitHub URL). Folio reads the installed version directly from `/Applications/<App>.app/Contents/Info.plist`, displays the real app icon, and highlights available updates with a red badge on the menu bar icon and card.
+- **Visual GitHub app library**: add any public or private repository (`owner/repo` or GitHub URL). Folio reads the installed version directly from `/Applications/<App>.app/Contents/Info.plist`, displays the real app icon, shows whether each installed app is running, and highlights available updates with a red badge on the menu bar icon and card.
 - **One-click install and update**: automatically picks the best macOS package for your architecture (`arm64` / `universal` / `x86_64`, `.zip` or `.dmg`), verifies `SHA-256` against `checksums-sha256.txt` when provided, extracts or mounts cleanly, gracefully closes running instances before replacing in `/Applications`, clears quarantine (`xattr -cr`) for ad-hoc builds, and optionally relaunches the updated app.
 - **One-click GitHub account discovery**: optionally connect your GitHub account via `gh CLI` or a Personal Access Token stored securely in the macOS Keychain to scan your repositories with macOS releases in a single GraphQL request. Public repositories work with zero authentication.
 - **ETag-cached update checks**: uses `If-None-Match` conditional headers so unchanged releases return `304 Not Modified` without consuming GitHub API quota.
 - **Zero-clutter native design**: pure AppKit `NSStatusBarButton` with lazy SwiftUI popover teardown, coalesced check timer (`Manual`, `3 h`, `6 h`, `12 h`, `24 h`), sleep/lock pause, Launch at Login (`SMAppService`), and bilingual English and French interface (`locales/en.json`, `locales/fr.json`).
+- **iCloud Drive storage**: settings and library are saved in the `Folio` folder at the root of iCloud Drive when it is available. Existing local library data is copied on first launch. GitHub tokens remain in the macOS Keychain.
 
 ### Resource Efficiency
 
@@ -110,11 +111,12 @@ Folio place une icône discrète dans la barre des menus et centralise vos propr
 
 ### Fonctionnalités
 
-- **Bibliothèque visuelle GitHub** : ajoutez n'importe quel dépôt public ou privé (`owner/repo` ou URL GitHub). Folio lit directement la version installée dans `/Applications/<App>.app/Contents/Info.plist`, affiche la vraie icône de l'app et signale les mises à jour par un badge rouge sur la barre des menus et la carte.
+- **Bibliothèque visuelle GitHub** : ajoutez n'importe quel dépôt public ou privé (`owner/repo` ou URL GitHub). Folio lit directement la version installée dans `/Applications/<App>.app/Contents/Info.plist`, affiche la vraie icône de l'app, indique si chaque app installée est en cours d'exécution et signale les mises à jour par un badge rouge sur la barre des menus et la carte.
 - **Installation et mise à jour en un clic** : sélectionne automatiquement le meilleur paquet macOS pour votre architecture (`arm64` / `universal` / `x86_64`, `.zip` ou `.dmg`), vérifie le `SHA-256` via `checksums-sha256.txt` s'il est présent, extrait ou monte proprement l'archive, ferme proprement l'app si elle tourne avant de remplacer `/Applications/<App>.app`, retire la quarantaine (`xattr -cr`) pour les builds ad-hoc et relance automatiquement l'app si elle était ouverte.
 - **Découverte en un clic de vos dépôts GitHub** : connectez en option votre compte via `gh CLI` ou un Personal Access Token stocké dans le Trousseau macOS pour lister vos dépôts publiant des releases macOS en une seule requête GraphQL. Les dépôts publics fonctionnent sans aucun token.
 - **Vérifications économes avec ETag** : utilise les en-têtes conditionnels `If-None-Match` (`304 Not Modified`) pour ne pas consommer le quota GitHub quand rien n'a changé.
 - **Design natif sobre** : `NSStatusBarButton` AppKit pur, libération immédiate du popover SwiftUI à la fermeture, vérification espacée (`Manuel`, `3 h`, `6 h`, `12 h`, `24 h`), pause sur veille/verrouillage, lancement au démarrage (`SMAppService`) et interface complète français et anglais (`locales/fr.json`, `locales/en.json`).
+- **Stockage iCloud Drive** : les réglages et la bibliothèque sont sauvegardés dans le dossier `Folio` à la racine d'iCloud Drive lorsqu'il est disponible. L'ancienne bibliothèque locale est copiée au premier lancement. Les tokens GitHub restent dans le Trousseau macOS.
 
 ### Sobriété et efficacité
 

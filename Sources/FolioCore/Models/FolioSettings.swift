@@ -56,16 +56,33 @@ public struct FolioSettings: Codable, Equatable, Sendable {
 public final class SettingsStore: @unchecked Sendable {
     private let defaults: UserDefaults
     private let storageKey: String
+    private let fileURL: URL?
 
-    public init(defaults: UserDefaults = .standard, storageKey: String = "com.infinition.Folio.settings.v1") {
+    public init(
+        defaults: UserDefaults = .standard,
+        storageKey: String = "com.infinition.Folio.settings.v1",
+        fileURL: URL? = nil
+    ) {
         self.defaults = defaults
         self.storageKey = storageKey
+        self.fileURL = fileURL ?? (storageKey == "com.infinition.Folio.settings.v1"
+            ? FolioDataDirectory.fileURL(named: "settings.json")
+            : nil)
     }
 
     public func load() -> FolioSettings {
+        if let fileURL,
+           let data = try? Data(contentsOf: fileURL),
+           let decoded = try? JSONDecoder().decode(FolioSettings.self, from: data) {
+            defaults.set(data, forKey: storageKey)
+            return decoded
+        }
         guard let data = defaults.data(forKey: storageKey),
               let decoded = try? JSONDecoder().decode(FolioSettings.self, from: data) else {
             return FolioSettings()
+        }
+        if let fileURL {
+            write(data, to: fileURL)
         }
         return decoded
     }
@@ -73,6 +90,21 @@ public final class SettingsStore: @unchecked Sendable {
     public func save(_ settings: FolioSettings) {
         if let data = try? JSONEncoder().encode(settings) {
             defaults.set(data, forKey: storageKey)
+            if let fileURL {
+                write(data, to: fileURL)
+            }
+        }
+    }
+
+    private func write(_ data: Data, to url: URL) {
+        do {
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try data.write(to: url, options: .atomic)
+        } catch {
+            // Keep the in-memory and UserDefaults settings available if iCloud is unavailable.
         }
     }
 }

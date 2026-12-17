@@ -244,6 +244,7 @@ private struct LibraryTabView: View {
                             RepoCardView(
                                 repo: repo,
                                 activeStage: coordinator.activeInstallStageByRepo[repo.id],
+                                isRunning: coordinator.isRunning(repo),
                                 l10n: l10n,
                                 onInstallOrUpdate: {
                                     Task { await coordinator.installOrUpdate(repo) }
@@ -324,6 +325,7 @@ private struct LibraryTabView: View {
 private struct RepoCardView: View {
     let repo: TrackedRepo
     let activeStage: InstallStage?
+    let isRunning: Bool
     @ObservedObject var l10n: L10n
     let onInstallOrUpdate: () -> Void
     let onOpenApp: () -> Void
@@ -344,6 +346,9 @@ private struct RepoCardView: View {
                             .font(.system(size: 12.5, weight: .semibold))
                             .lineLimit(1)
                         statusBadge
+                        if repo.installedAppPath != nil {
+                            runningBadge
+                        }
                     }
 
                     HStack(spacing: 6) {
@@ -393,6 +398,21 @@ private struct RepoCardView: View {
                 .strokeBorder(repo.hasUpdate ? Color.accentColor.opacity(0.35) : Color.primary.opacity(0.07), lineWidth: 0.8)
         )
         .onHover { isHovered = $0 }
+    }
+
+    private var runningBadge: some View {
+        HStack(spacing: 3) {
+            Circle()
+                .fill(isRunning ? Color.green : Color.secondary.opacity(0.55))
+                .frame(width: 5, height: 5)
+            Text(l10n.t(isRunning ? "status.running" : "status.not_running"))
+                .font(.system(size: 9, weight: .medium))
+        }
+        .foregroundStyle(isRunning ? Color.green : Color.secondary)
+        .padding(.horizontal, 5.5)
+        .padding(.vertical, 1.5)
+        .background((isRunning ? Color.green : Color.secondary).opacity(0.12), in: Capsule())
+        .accessibilityElement(children: .combine)
     }
 
     @ViewBuilder
