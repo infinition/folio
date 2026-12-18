@@ -34,7 +34,8 @@ public final class FolioCoordinator: ObservableObject {
     @Published public var selectedTab: FolioTab = .library
     @Published public var libraryFilter: LibraryFilter = .all
     @Published public private(set) var repos: [TrackedRepo] = []
-    @Published public private(set) var runningAppIdentifiers: Set<String> = []
+    @Published public private(set) var runningAppSnapshot: RunningAppSnapshot = .empty
+    @Published public private(set) var terminatingRepoIDs: Set<String> = []
     @Published public private(set) var discoveredRepos: [DiscoveredGitHubRepo] = []
     @Published public private(set) var activeInstallStageByRepo: [String: InstallStage] = [:]
     @Published public private(set) var isCheckingUpdates: Bool = false
@@ -52,12 +53,15 @@ public final class FolioCoordinator: ObservableObject {
     private let releasesService: GitHubReleasesService
     private let installerService: AppInstallerService
     private let appScanner: LocalAppScanner
+    private let runningAppController: any RunningAppControlling
     private let powerMonitor: PowerStateMonitor
     private let isDemoMode: Bool
 
     private var statusBarController: FolioStatusBarController?
     private var checkTimer: DispatchSourceTimer?
+    private var popoverRefreshTimer: DispatchSourceTimer?
     private var workspaceObservers: [NSObjectProtocol] = []
+    private var runningAppsKVO: NSKeyValueObservation?
     private var isStarted = false
     private var isPopoverOpen = false
 
@@ -68,6 +72,7 @@ public final class FolioCoordinator: ObservableObject {
         releasesService: GitHubReleasesService = GitHubReleasesService(),
         installerService: AppInstallerService = AppInstallerService(),
         appScanner: LocalAppScanner = LocalAppScanner(),
+        runningAppController: any RunningAppControlling = WorkspaceRunningAppController(),
         isDemoMode: Bool = false
     ) {
         self.settingsStore = settingsStore
@@ -76,6 +81,7 @@ public final class FolioCoordinator: ObservableObject {
         self.releasesService = releasesService
         self.installerService = installerService
         self.appScanner = appScanner
+        self.runningAppController = runningAppController
         self.powerMonitor = PowerStateMonitor()
         self.isDemoMode = isDemoMode
 
@@ -103,6 +109,11 @@ public final class FolioCoordinator: ObservableObject {
             workspaceObservers.append(workspaceCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in self?.refreshRunningApps() }
             })
+        }
+        // KVO on runningApplications also fires for LSUIElement / accessory menu-bar apps,
+        // whereas NSWorkspace launch/terminate notifications only fire for regular apps.
+        runningAppsKVO = NSWorkspace.shared.observe(\.runningApplications, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor in self?.refreshRunningApps() }
         }
 
         powerMonitor.onPauseStateChanged = { [weak self] paused in
@@ -132,7 +143,10 @@ public final class FolioCoordinator: ObservableObject {
 
     public func shutdown() {
         stopCheckTimer()
+        stopPopoverRefreshTimer()
         powerMonitor.stop()
+        runningAppsKVO?.invalidate()
+        runningAppsKVO = nil
         for observer in workspaceObservers {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
         }
@@ -148,7 +162,9 @@ public final class FolioCoordinator: ObservableObject {
         if open {
             rescanLocalApps()
             refreshFootprint()
+            startPopoverRefreshTimer()
         } else {
+            stopPopoverRefreshTimer()
             // Release discovered list when popover closes to keep resting footprint minimal.
             discoveredRepos = []
         }
@@ -191,26 +207,14 @@ public final class FolioCoordinator: ObservableObject {
     }
 
     public func isRunning(_ repo: TrackedRepo) -> Bool {
-        if let bundleID = repo.installedBundleID?.lowercased(), runningAppIdentifiers.contains(bundleID) {
-            return true
-        }
-        if let path = repo.installedAppPath {
-            return runningAppIdentifiers.contains(URL(fileURLWithPath: path).standardizedFileURL.path)
-        }
-        return false
+        runningAppSnapshot.isRunning(repo)
     }
 
-    private func refreshRunningApps() {
-        var identifiers = Set<String>()
-        for app in NSWorkspace.shared.runningApplications {
-            if let bundleID = app.bundleIdentifier?.lowercased() {
-                identifiers.insert(bundleID)
-            }
-            if let bundleURL = app.bundleURL {
-                identifiers.insert(bundleURL.standardizedFileURL.path)
-            }
+    public func refreshRunningApps() {
+        let snapshot = RunningAppSnapshot(processes: runningAppController.currentRunningProcesses())
+        if runningAppSnapshot != snapshot {
+            runningAppSnapshot = snapshot
         }
-        runningAppIdentifiers = identifiers
     }
 
     // MARK: - Library Management
@@ -459,7 +463,29 @@ public final class FolioCoordinator: ObservableObject {
     public func openInstalledApp(_ repo: TrackedRepo) {
         guard let path = repo.installedAppPath, FileManager.default.fileExists(atPath: path) else { return }
         let url = URL(fileURLWithPath: path)
-        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { _, _ in }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await self.runningAppController.openApplication(at: url)
+            self.refreshRunningApps()
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            self.refreshRunningApps()
+        }
+    }
+
+    public func closeInstalledApp(_ repo: TrackedRepo) {
+        guard !terminatingRepoIDs.contains(repo.id) else { return }
+        terminatingRepoIDs.insert(repo.id)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.terminatingRepoIDs.remove(repo.id)
+                self.refreshRunningApps()
+            }
+            _ = await self.runningAppController.terminateMatchingApps(for: repo)
+            self.refreshRunningApps()
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            self.refreshRunningApps()
+        }
     }
 
     public func revealInFinder(_ repo: TrackedRepo) {
@@ -624,6 +650,24 @@ public final class FolioCoordinator: ObservableObject {
     private func stopCheckTimer() {
         checkTimer?.cancel()
         checkTimer = nil
+    }
+
+    private func startPopoverRefreshTimer() {
+        stopPopoverRefreshTimer()
+        let source = DispatchSource.makeTimerSource(queue: .main)
+        source.schedule(deadline: .now() + .milliseconds(1500), repeating: .milliseconds(1500), leeway: .milliseconds(250))
+        source.setEventHandler { [weak self] in
+            Task { @MainActor in
+                self?.refreshRunningApps()
+            }
+        }
+        source.resume()
+        popoverRefreshTimer = source
+    }
+
+    private func stopPopoverRefreshTimer() {
+        popoverRefreshTimer?.cancel()
+        popoverRefreshTimer = nil
     }
 
     private func syncLaunchAtLoginStateFromSystem() {

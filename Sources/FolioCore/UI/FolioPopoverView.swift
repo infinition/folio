@@ -35,7 +35,7 @@ public struct FolioPopoverView: View {
                 }
             }
         }
-        .frame(width: 420)
+        .frame(width: 448)
         .background(.ultraThinMaterial)
     }
 
@@ -245,11 +245,13 @@ private struct LibraryTabView: View {
                                 repo: repo,
                                 activeStage: coordinator.activeInstallStageByRepo[repo.id],
                                 isRunning: coordinator.isRunning(repo),
+                                isTerminating: coordinator.terminatingRepoIDs.contains(repo.id),
                                 l10n: l10n,
                                 onInstallOrUpdate: {
                                     Task { await coordinator.installOrUpdate(repo) }
                                 },
                                 onOpenApp: { coordinator.openInstalledApp(repo) },
+                                onCloseApp: { coordinator.closeInstalledApp(repo) },
                                 onRevealFinder: { coordinator.revealInFinder(repo) },
                                 onOpenGitHub: { coordinator.openReleasePage(repo) },
                                 onRemove: { coordinator.removeRepo(repo) }
@@ -326,9 +328,11 @@ private struct RepoCardView: View {
     let repo: TrackedRepo
     let activeStage: InstallStage?
     let isRunning: Bool
+    let isTerminating: Bool
     @ObservedObject var l10n: L10n
     let onInstallOrUpdate: () -> Void
     let onOpenApp: () -> Void
+    let onCloseApp: () -> Void
     let onRevealFinder: () -> Void
     let onOpenGitHub: () -> Void
     let onRemove: () -> Void
@@ -499,6 +503,18 @@ private struct RepoCardView: View {
                     Button(l10n.t("action.update"), action: onInstallOrUpdate)
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
+                    if isRunning {
+                        Button(role: .destructive, action: onCloseApp) {
+                            Image(systemName: "stop.circle.fill")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.red)
+                        .controlSize(.small)
+                        .disabled(isTerminating)
+                        .help(l10n.t("action.close_app"))
+                        .accessibilityLabel(l10n.t("action.close_app"))
+                    }
                 case .notInstalled:
                     Button(l10n.t("action.install"), action: onInstallOrUpdate)
                         .buttonStyle(.borderedProminent)
@@ -507,6 +523,15 @@ private struct RepoCardView: View {
                     Button(l10n.t("action.open"), action: onOpenApp)
                         .buttonStyle(.bordered)
                         .controlSize(.small)
+                    if isRunning {
+                        Button(l10n.t("action.close"), role: .destructive, action: onCloseApp)
+                            .buttonStyle(.bordered)
+                            .tint(.red)
+                            .controlSize(.small)
+                            .disabled(isTerminating)
+                            .help(l10n.t("action.close_app"))
+                            .accessibilityLabel(l10n.t("action.close_app"))
+                    }
                 case .noMacAsset:
                     Button(l10n.t("action.github"), action: onOpenGitHub)
                         .buttonStyle(.bordered)
@@ -517,6 +542,10 @@ private struct RepoCardView: View {
             Menu {
                 if repo.installedAppPath != nil {
                     Button(l10n.t("action.open"), action: onOpenApp)
+                    if isRunning {
+                        Button(l10n.t("action.close_app"), role: .destructive, action: onCloseApp)
+                            .disabled(isTerminating)
+                    }
                     Button(l10n.t("action.reinstall"), action: onInstallOrUpdate)
                     Button(l10n.t("action.reveal_finder"), action: onRevealFinder)
                     Divider()

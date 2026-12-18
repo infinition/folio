@@ -47,6 +47,8 @@
   "action.update": "Update",
   "action.install": "Install",
   "action.open": "Open",
+  "action.close": "Close",
+  "action.close_app": "Close application",
   "action.reinstall": "Reinstall latest",
   "action.reveal_finder": "Reveal in Finder",
   "action.open_release": "View GitHub Release",
