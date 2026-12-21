@@ -38,6 +38,36 @@ final class PublicDiscoveryTests: XCTestCase {
         }
     }
 
+    func testAppPackageWinsOverAuxiliaryArchive() {
+        let names = ["runners-macos-universal.zip", "Example_1.0_universal.dmg"]
+        let assets = names.map { RawReleaseAsset(name: $0, downloadURL: "", sizeBytes: 1) }
+        XCTAssertEqual(ReleaseAssetSelector.selectBestMacAsset(from: assets, repository: "example")?.name, names.last)
+    }
+
+    @MainActor
+    func testUnfollowingPreservesManualEntriesAndRemovals() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = SettingsStore(defaults: defaults, storageKey: "settings")
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer { try? FileManager.default.removeItem(at: path) }
+        let library = LibraryStore(fileURL: path)
+        let manual = TrackedRepo(owner: "infinition", repo: "manual")
+        var auto = TrackedRepo(owner: "infinition", repo: "auto")
+        auto.sourceAccount = "infinition"
+        library.save([manual, auto])
+        let coordinator = FolioCoordinator(settingsStore: store, libraryStore: library)
+        coordinator.updateSettings { $0.includeInfinition = false }
+        XCTAssertEqual(library.load(), [manual])
+        XCTAssertFalse(store.load().includeInfinition)
+        store.save(FolioSettings())
+        library.save([auto])
+        let active = FolioCoordinator(settingsStore: store, libraryStore: library)
+        active.removeRepo(auto)
+        XCTAssertTrue(store.load().excludedRepoIDs.contains(auto.id))
+    }
+
     func testPaginationPartialResultsAndResume() async throws {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [DiscoveryProtocol.self]

@@ -41,7 +41,8 @@ public enum ReleaseAssetSelector {
     public static func selectBestMacAsset(
         from assets: [RawReleaseAsset],
         hostArch: HostArchitecture = .current,
-        requireMacHint: Bool = false
+        requireMacHint: Bool = false,
+        repository: String? = nil
     ) -> ReleaseAssetInfo? {
         var best: (asset: ReleaseAssetInfo, score: Int)?
 
@@ -74,6 +75,7 @@ public enum ReleaseAssetSelector {
             if requireMacHint && !isMacNamed { continue }
             var score = 0
             if isMacNamed { score += 40 }
+            if let repository, lower.hasPrefix(repository.lowercased()) { score += 15 }
             if kind == .zip { score += 5 } // Fast ditto extraction without hdiutil attach overhead
 
             switch hostArch {

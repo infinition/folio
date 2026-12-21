@@ -218,6 +218,15 @@ private struct LibraryTabView: View {
             .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75))
 
+            if let account = coordinator.scanningAccounts.sorted().first {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text(l10n.t("account.scanning", ["name": account]))
+                        .font(.system(size: 11))
+                        .lineLimit(1)
+                }
+            }
+
             // Filter Pills
             HStack(spacing: 6) {
                 filterPill(.all, title: l10n.t("library.filter.all"))
@@ -283,7 +292,6 @@ private struct LibraryTabView: View {
             if coordinator.repos.isEmpty {
                 Button(l10n.t("library.empty_discover_cta")) {
                     coordinator.selectedTab = .discover
-                    Task { await coordinator.discoverMyGitHubApps() }
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
@@ -575,11 +583,23 @@ private struct RepoCardView: View {
     }
 }
 
-// MARK: - Discover My GitHub Apps Tab
+// MARK: - Account Discovery
 
 private struct DiscoverTabView: View {
     @ObservedObject var coordinator: FolioCoordinator
     @ObservedObject var l10n: L10n
+
+    @State private var accountInput = ""
+    @State private var adding = false
+
+    private func follow() {
+        guard let account = GitHubAccount.parse(accountInput), !adding else { return }
+        adding = true
+        Task {
+            await coordinator.addRepo(rawInput: account)
+            adding = false
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -590,43 +610,32 @@ private struct DiscoverTabView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-
-                Button {
-                    Task { await coordinator.discoverMyGitHubApps() }
-                } label: {
-                    HStack(spacing: 6) {
-                        if coordinator.isDiscovering {
-                            ProgressView().controlSize(.mini)
-                        } else {
-                            Image(systemName: "sparkle.magnifyingglass")
-                                .font(.system(size: 11.5, weight: .semibold))
-                        }
-                        Text(coordinator.isDiscovering ? l10n.t("discover.scanning") : l10n.t("discover.scan_button"))
-                            .font(.system(size: 11.5, weight: .semibold))
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 2)
+                HStack {
+                    TextField(l10n.t("account.placeholder"), text: $accountInput)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit { follow() }
+                    Button(l10n.t(adding ? "discover.scanning" : "account.follow"), action: follow)
+                        .buttonStyle(.borderedProminent)
+                        .disabled(adding || GitHubAccount.parse(accountInput) == nil)
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(coordinator.isDiscovering)
+                .controlSize(.small)
+                if coordinator.authSource != .none {
+                    Button(l10n.t(coordinator.isDiscovering ? "discover.scanning" : "discover.scan_button")) {
+                        Task { await coordinator.discoverMyGitHubApps() }
+                    }
+                    .buttonStyle(.link)
+                    .controlSize(.small)
+                    .disabled(coordinator.isDiscovering)
+                }
             }
             .padding(10)
             .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
             .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75))
 
             if coordinator.discoveredRepos.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: "shippingbox")
-                        .font(.system(size: 26))
-                        .foregroundStyle(.secondary.opacity(0.7))
-                    Text(l10n.t("discover.empty"))
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 36)
-                .padding(.horizontal, 16)
+                AccountSettingsView(coordinator: coordinator, l10n: l10n)
+                    .padding(10)
+                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
             } else {
                 ScrollView(.vertical, showsIndicators: true) {
                     LazyVStack(spacing: 6) {
@@ -692,6 +701,48 @@ private struct DiscoverTabView: View {
     }
 }
 
+private struct AccountSettingsView: View {
+    @ObservedObject var coordinator: FolioCoordinator
+    @ObservedObject var l10n: L10n
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle(isOn: Binding(
+                get: { coordinator.settings.includeInfinition },
+                set: { enabled in coordinator.updateSettings { $0.includeInfinition = enabled } }
+            )) {
+                Text(l10n.t("account.builtin", ["name": GitHubAccount.builtIn]))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .toggleStyle(.switch)
+            .controlSize(.mini)
+
+            let accounts = coordinator.settings.followedAccounts
+            if !accounts.isEmpty {
+                ScrollView {
+                    VStack(spacing: 6) {
+                        ForEach(accounts, id: \.self) { account in
+                            HStack {
+                                Text("@\(account)").lineLimit(1)
+                                Spacer()
+                                Button(l10n.t("account.unfollow")) {
+                                    coordinator.updateSettings { $0.followedAccounts.removeAll { $0 == account } }
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                }
+                .frame(height: CGFloat(min(accounts.count, 4)) * 27)
+            }
+            Text(l10n.t("account.hint"))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.system(size: 11.5))
+    }
+}
+
 // MARK: - Settings Tab
 
 private struct SettingsTabView: View {
@@ -727,6 +778,10 @@ private struct SettingsTabView: View {
                         toggleRow(l10n.t("settings.relaunch_running"), isOn: binding(\.relaunchRunningAppOnUpdate))
                         toggleRow(l10n.t("settings.include_prereleases"), isOn: binding(\.includePreReleases))
                     }
+                }
+
+                sectionCard(title: l10n.t("account.title")) {
+                    AccountSettingsView(coordinator: coordinator, l10n: l10n)
                 }
 
                 sectionCard(title: l10n.t("settings.section.github")) {

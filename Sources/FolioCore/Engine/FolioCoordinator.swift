@@ -39,6 +39,8 @@ public final class FolioCoordinator: ObservableObject {
     @Published public private(set) var discoveredRepos: [DiscoveredGitHubRepo] = []
     @Published public private(set) var activeInstallStageByRepo: [String: InstallStage] = [:]
     @Published public private(set) var isCheckingUpdates: Bool = false
+    @Published public private(set) var scanningAccounts: Set<String> = []
+    private var accountScans: [String: Task<PublicDiscoveryResult, Error>] = [:]
     @Published public private(set) var isDiscovering: Bool = false
     @Published public private(set) var authSource: AuthSource = .none
     @Published public private(set) var viewerLogin: String = ""
@@ -87,7 +89,10 @@ public final class FolioCoordinator: ObservableObject {
 
         let loadedSettings = settingsStore.load()
         self.settings = loadedSettings
-        self.repos = isDemoMode ? [] : libraryStore.load()
+        self.repos = isDemoMode ? [] : libraryStore.load().filter { repo in
+            guard let source = repo.sourceAccount else { return true }
+            return loadedSettings.activeAccounts.contains(source) && !loadedSettings.excludedRepoIDs.contains(repo.id)
+        }
 
         if !isDemoMode {
             L10n.shared.setLanguage(loadedSettings.language)
@@ -135,7 +140,7 @@ public final class FolioCoordinator: ObservableObject {
 
         Task {
             await self.resolveAuthState()
-            if !self.repos.isEmpty {
+            if !self.repos.isEmpty || !self.settings.activeAccounts.isEmpty {
                 await self.checkAllUpdates()
             }
         }
@@ -221,6 +226,10 @@ public final class FolioCoordinator: ObservableObject {
 
     public func addRepo(rawInput: String) async {
         guard !isDemoMode else { return }
+        if let account = GitHubAccount.parse(rawInput) {
+            await syncAccount(account, explicit: true, token: await resolveTokenOffMain())
+            return
+        }
         guard let slug = RepoSlug.parse(rawInput) else {
             statusBanner = FolioBanner(text: L10n.shared.t("library.invalid_repo"), isError: true)
             return
@@ -250,7 +259,10 @@ public final class FolioCoordinator: ObservableObject {
                 eTag: nil,
                 token: token
             )
-            applyFetchResult(fetched, to: &newRepo)
+            guard !repos.contains(where: { $0.id == slug.normalizedKey }) else { return }
+            newRepo.apply(fetched)
+            settings.excludedRepoIDs.remove(newRepo.id)
+            settingsStore.save(settings)
             // Re-match local app now that asset filename hint is available
             if newRepo.installedAppPath == nil, let match = appScanner.matchRepo(newRepo, against: installed) {
                 newRepo.installedAppPath = match.path
@@ -264,7 +276,7 @@ public final class FolioCoordinator: ObservableObject {
             statusBanner = FolioBanner(text: L10n.shared.t("library.added", ["repo": slug.fullName]))
         } catch {
             statusBanner = FolioBanner(
-                text: L10n.shared.t("library.add_failed", ["repo": slug.fullName, "error": error.localizedDescription]),
+                text: L10n.shared.t("library.add_failed", ["repo": slug.fullName, "error": L10n.shared.message(for: error)]),
                 isError: true
             )
         }
@@ -305,59 +317,110 @@ public final class FolioCoordinator: ObservableObject {
     }
 
     public func removeRepo(_ repo: TrackedRepo) {
-        repos.removeAll { $0.id == repo.id }
-        if !isDemoMode {
-            libraryStore.save(repos)
+        if settings.activeAccounts.contains(repo.owner.lowercased()) {
+            settings.excludedRepoIDs.insert(repo.id)
+            settingsStore.save(settings)
         }
+        repos.removeAll { $0.id == repo.id }
+        if !isDemoMode { libraryStore.save(repos) }
         statusBarController?.updateAppearance()
+    }
+
+    private func syncAccount(_ account: String, explicit: Bool, token: String?) async {
+        guard !isDemoMode, !scanningAccounts.contains(account) else { return }
+        scanningAccounts.insert(account)
+        defer {
+            scanningAccounts.remove(account)
+            accountScans.removeValue(forKey: account)
+        }
+        let pre = settings.includePreReleases
+        let excluded = Set(repos.map(\.id)).union(settings.excludedRepoIDs)
+        let task = Task { [releasesService] in
+            try await releasesService.discoverPublicApps(
+                account: account, excluding: excluded, includePreReleases: pre,
+                token: token, budget: token == nil ? (explicit ? 45 : 28) : 150
+            )
+        }
+        accountScans[account] = task
+        do {
+            let result = try await task.value
+            guard !task.isCancelled, pre == settings.includePreReleases else { return }
+            if explicit {
+                if account == GitHubAccount.builtIn {
+                    settings.includeInfinition = true
+                } else if !settings.followedAccounts.contains(account) {
+                    settings.followedAccounts.append(account)
+                    settings.followedAccounts.sort()
+                }
+                settingsStore.save(settings)
+                libraryFilter = .all
+                selectedTab = .library
+            }
+            guard settings.activeAccounts.contains(account) else { return }
+            let installed = appScanner.scanInstalledApps()
+            var seen = Set(repos.map(\.id)).union(settings.excludedRepoIDs)
+            var additions = [TrackedRepo]()
+            for var entry in result.repos where seen.insert(entry.id).inserted {
+                entry.matchLocalApp(in: installed, scanner: appScanner)
+                additions.append(entry)
+            }
+            if !additions.isEmpty {
+                repos = sortRepos(repos + additions)
+                libraryStore.save(repos)
+                statusBarController?.updateAppearance()
+            }
+            if explicit || (result.incomplete && additions.isEmpty && repos.isEmpty) {
+                let key = result.incomplete ? "account.partial" : "account.added"
+                statusBanner = FolioBanner(text: L10n.shared.t(key, [
+                    "name": account, "count": additions.count.formatted(.number.locale(L10n.shared.currentLocale))
+                ]))
+            }
+        } catch {
+            guard !task.isCancelled else { return }
+            statusBanner = FolioBanner(text: L10n.shared.t("account.error", [
+                "name": account, "error": L10n.shared.message(for: error)
+            ]), isError: true)
+        }
     }
 
     public func checkAllUpdates() async {
         guard !isDemoMode, !isCheckingUpdates else { return }
         isCheckingUpdates = true
+        defer { isCheckingUpdates = false }
         statusBanner = nil
-
-        let installed = appScanner.scanInstalledApps()
+        rescanLocalApps()
         let token = await resolveTokenOffMain()
-        let currentRepos = repos
         let includePre = settings.includePreReleases
 
-        var updatedList: [TrackedRepo] = []
-        updatedList.reserveCapacity(currentRepos.count)
-
-        for var repo in currentRepos {
-            if let match = appScanner.matchRepo(repo, against: installed) {
-                repo.installedAppPath = match.path
-                repo.installedVersion = match.version
-                repo.installedBundleID = match.bundleIdentifier
-            } else {
-                repo.installedAppPath = nil
-                repo.installedVersion = nil
-            }
-
+        // Merge into the live library so removing a source during a check stays effective.
+        for repo in repos {
+            guard includePre == settings.includePreReleases else { return }
+            guard repos.contains(where: { $0.id == repo.id }) else { continue }
             do {
                 let result = try await releasesService.fetchLatestRelease(
-                    owner: repo.owner,
-                    repo: repo.repo,
-                    includePreReleases: includePre,
-                    eTag: repo.eTag,
-                    token: token
+                    owner: repo.owner, repo: repo.repo, includePreReleases: includePre,
+                    eTag: repo.eTag, token: token, requireMacHint: repo.sourceAccount != nil
                 )
-                applyFetchResult(result, to: &repo)
-                repo.lastError = nil
+                if includePre == settings.includePreReleases, let idx = repos.firstIndex(where: { $0.id == repo.id }) {
+                    repos[idx].apply(result)
+                }
+            } catch GitHubReleasesError.rateLimited {
+                statusBanner = FolioBanner(text: L10n.shared.t("github.quota"), isError: true)
+                break
             } catch {
-                repo.lastError = error.localizedDescription
+                if let idx = repos.firstIndex(where: { $0.id == repo.id }) {
+                    repos[idx].lastError = L10n.shared.message(for: error)
+                }
             }
-
-            updatedList.append(repo)
         }
-
-        repos = sortRepos(updatedList)
-        lastCheckedAt = Date()
+        repos = sortRepos(repos)
         libraryStore.save(repos)
-        isCheckingUpdates = false
-        refreshFootprint()
         statusBarController?.updateAppearance()
+        for account in settings.activeAccounts where settings.activeAccounts.contains(account) {
+            await syncAccount(account, explicit: false, token: token)
+        }
+        lastCheckedAt = Date()
+        refreshFootprint()
     }
 
     public func discoverMyGitHubApps() async {
@@ -384,7 +447,7 @@ public final class FolioCoordinator: ObservableObject {
             discoveredRepos = result.repos
         } catch {
             statusBanner = FolioBanner(
-                text: L10n.shared.t("discover.error", ["error": error.localizedDescription]),
+                text: L10n.shared.t("discover.error", ["error": L10n.shared.message(for: error)]),
                 isError: true
             )
         }
@@ -444,7 +507,7 @@ public final class FolioCoordinator: ObservableObject {
             statusBanner = FolioBanner(
                 text: L10n.shared.t("install.failed", [
                     "name": repo.displayName,
-                    "error": error.localizedDescription
+                    "error": L10n.shared.message(for: error)
                 ]),
                 isError: true
             )
@@ -561,8 +624,23 @@ public final class FolioCoordinator: ObservableObject {
         let loginChanged = next.launchAtLogin != settings.launchAtLogin
         let preReleaseChanged = next.includePreReleases != settings.includePreReleases
 
+        let removed = Set(settings.activeAccounts).subtracting(next.activeAccounts)
+        let added = Set(next.activeAccounts).subtracting(settings.activeAccounts)
         settings = next
         settingsStore.save(next)
+        if !removed.isEmpty {
+            for account in removed { accountScans[account]?.cancel() }
+            repos.removeAll { repo in repo.sourceAccount.map(removed.contains) ?? false }
+            if !isDemoMode { libraryStore.save(repos) }
+            statusBarController?.updateAppearance()
+        }
+        for account in added {
+            Task {
+                let token = await resolveTokenOffMain()
+                guard settings.activeAccounts.contains(account) else { return }
+                await syncAccount(account, explicit: false, token: token)
+            }
+        }
 
         if languageChanged {
             L10n.shared.setLanguage(next.language)
@@ -586,21 +664,6 @@ public final class FolioCoordinator: ObservableObject {
     }
 
     // MARK: - Helpers
-
-    private func applyFetchResult(_ result: ReleaseFetchResult, to repo: inout TrackedRepo) {
-        repo.lastCheckedAt = Date()
-        if let eTag = result.eTag {
-            repo.eTag = eTag
-        }
-        guard !result.notModified else { return }
-        repo.latestTag = result.tagName
-        repo.latestVersion = result.version
-        repo.latestReleaseNotes = result.releaseNotes
-        repo.latestPublishedAt = result.publishedAt
-        repo.latestHTMLURL = result.htmlURL
-        repo.latestAsset = result.macAsset
-        repo.checksumAsset = result.checksumAsset
-    }
 
     private func sortRepos(_ list: [TrackedRepo]) -> [TrackedRepo] {
         list.sorted { lhs, rhs in

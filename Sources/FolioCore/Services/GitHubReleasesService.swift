@@ -12,22 +12,25 @@ public struct ReleaseFetchResult: Sendable {
     public let checksumAsset: ReleaseAssetInfo?
 }
 
-public enum GitHubReleasesError: LocalizedError, Sendable {
+public enum GitHubReleasesError: Error, Sendable {
     case invalidURL
     case notFound
     case rateLimited
     case unauthorized
     case httpError(Int)
     case decodingFailed
+}
 
-    public var errorDescription: String? {
-        switch self {
-        case .invalidURL: return "Invalid GitHub URL."
-        case .notFound: return "Repository or release not found."
-        case .rateLimited: return "GitHub API rate limit reached. Connect gh CLI or a token in Settings."
-        case .unauthorized: return "GitHub authentication failed."
-        case .httpError(let code): return "GitHub returned HTTP \(code)."
-        case .decodingFailed: return "Unexpected GitHub API response."
+extension L10n {
+    func message(for error: Error) -> String {
+        guard let github = error as? GitHubReleasesError else { return error.localizedDescription }
+        switch github {
+        case .invalidURL: return t("github.invalid")
+        case .notFound: return t("github.missing")
+        case .rateLimited: return t("github.quota")
+        case .unauthorized: return t("github.unauthorized")
+        case .httpError(let code): return t("github.http", ["code": String(code)])
+        case .decodingFailed: return t("github.invalid_response")
         }
     }
 }
@@ -122,7 +125,7 @@ public final class GitHubReleasesService: Sendable {
             releaseDict = dict
         }
 
-        return parseReleaseDictionary(releaseDict, eTag: responseETag, requireMacHint: requireMacHint)
+        return parseReleaseDictionary(releaseDict, repository: repo, eTag: responseETag, requireMacHint: requireMacHint)
     }
 
     public func fetchViewerLogin(token: String) async throws -> String {
@@ -233,7 +236,7 @@ public final class GitHubReleasesService: Sendable {
                 return RawReleaseAsset(name: name, downloadURL: dl, sizeBytes: size)
             }
 
-            guard let macAsset = ReleaseAssetSelector.selectBestMacAsset(from: rawAssets, requireMacHint: true) else {
+            guard let macAsset = ReleaseAssetSelector.selectBestMacAsset(from: rawAssets, requireMacHint: true, repository: repoName) else {
                 continue
             }
             let checksumAsset = ReleaseAssetSelector.selectChecksumAsset(from: rawAssets)
@@ -265,7 +268,7 @@ public final class GitHubReleasesService: Sendable {
         return (login, discovered)
     }
 
-    private func parseReleaseDictionary(_ dict: [String: Any], eTag: String?, requireMacHint: Bool) -> ReleaseFetchResult {
+    private func parseReleaseDictionary(_ dict: [String: Any], repository: String, eTag: String?, requireMacHint: Bool) -> ReleaseFetchResult {
         let iso = ISO8601DateFormatter()
         let tag = dict["tag_name"] as? String
         let version = tag.map { VersionComparator.normalize($0) }
@@ -283,7 +286,7 @@ public final class GitHubReleasesService: Sendable {
             return RawReleaseAsset(name: name, downloadURL: dl, sizeBytes: size)
         }
 
-        let macAsset = ReleaseAssetSelector.selectBestMacAsset(from: rawAssets, requireMacHint: requireMacHint)
+        let macAsset = ReleaseAssetSelector.selectBestMacAsset(from: rawAssets, requireMacHint: requireMacHint, repository: repository)
         let checksumAsset = ReleaseAssetSelector.selectChecksumAsset(from: rawAssets)
 
         return ReleaseFetchResult(
