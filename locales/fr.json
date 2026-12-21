@@ -120,5 +120,14 @@
   "github.http": "GitHub a renvoyé le code HTTP {code}.",
   "github.invalid_response": "Réponse GitHub inattendue.",
 
+  "install.missing": "Aucun paquet macOS trouvé.",
+  "install.download_error": "Échec du téléchargement.",
+  "install.mismatch": "Somme SHA-256 incorrecte. Installation annulée.",
+  "install.no_checksum": "Impossible de vérifier la somme SHA-256 de Folio.",
+  "install.invalid_folio": "Mise à jour de Folio invalide. Vérifiez la source et la version.",
+  "install.extraction": "Traitement du paquet impossible. {detail}",
+  "install.no_bundle": "Aucune app macOS trouvée dans ce paquet.",
+  "install.copy": "Installation impossible dans /Applications. {detail}",
+
   "unit.mb": "Mo"
 }

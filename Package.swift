@@ -27,6 +27,7 @@ let package = Package(
             dependencies: ["FolioCore"],
             path: "Sources/FolioApp"
         ),
+        .executableTarget(name: "FolioRelaunch", path: "Sources/FolioRelaunch"),
         .testTarget(
             name: "FolioTests",
             dependencies: ["FolioCore"],

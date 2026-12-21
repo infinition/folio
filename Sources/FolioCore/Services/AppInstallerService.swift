@@ -12,7 +12,7 @@ public struct InstallOutcome: Sendable {
     public let relaunched: Bool
 }
 
-public enum AppInstallError: LocalizedError, Sendable {
+public enum AppInstallError: Error, Sendable {
     case missingAsset
     case downloadFailed
     case checksumMismatch(expected: String, actual: String)
@@ -20,14 +20,21 @@ public enum AppInstallError: LocalizedError, Sendable {
     case appBundleNotFound
     case installCopyFailed(String)
 
-    public var errorDescription: String? {
-        switch self {
-        case .missingAsset: return "No macOS release asset found."
-        case .downloadFailed: return "Failed to download release archive."
-        case .checksumMismatch: return "SHA-256 checksum mismatch. Installation aborted for safety."
-        case .extractionFailed(let detail): return "Extraction failed: \(detail)"
-        case .appBundleNotFound: return "No .app bundle found inside the downloaded package."
-        case .installCopyFailed(let detail): return "Could not install app into /Applications: \(detail)"
+    case invalidFolio
+    case checksumUnavailable
+}
+
+extension L10n {
+    func installationMessage(_ error: AppInstallError) -> String {
+        switch error {
+        case .missingAsset: return t("install.missing")
+        case .downloadFailed: return t("install.download_error")
+        case .checksumMismatch: return t("install.mismatch")
+        case .checksumUnavailable: return t("install.no_checksum")
+        case .invalidFolio: return t("install.invalid_folio")
+        case .extractionFailed(let detail): return t("install.extraction", ["detail": detail])
+        case .appBundleNotFound: return t("install.no_bundle")
+        case .installCopyFailed(let detail): return t("install.copy", ["detail": detail])
         }
     }
 }
@@ -55,8 +62,14 @@ public final class AppInstallerService: Sendable {
         verifyChecksums: Bool,
         clearQuarantine: Bool,
         relaunchIfRunning: Bool,
+        repositoryID: String? = nil,
+        releaseTag: String? = nil,
         onStage: @escaping @Sendable (InstallStage) -> Void
     ) async throws -> InstallOutcome {
+        let updatingFolio = repositoryID == GitHubAccount.folioID
+        if updatingFolio {
+            try FolioUpdate.validateRelease(asset: asset, checksum: checksumAsset, tag: releaseTag)
+        }
         let fm = FileManager.default
         let stagingDir = fm.temporaryDirectory.appendingPathComponent("Folio-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
@@ -66,7 +79,8 @@ public final class AppInstallerService: Sendable {
 
         // 1. Download release package
         onStage(.downloading)
-        guard let downloadURL = URL(string: asset.downloadURL) else {
+        guard let downloadURL = URL(string: asset.downloadURL), downloadURL.scheme == "https",
+              !asset.name.contains("/"), !asset.name.isEmpty else {
             throw AppInstallError.downloadFailed
         }
         let archiveURL = stagingDir.appendingPathComponent(asset.name)
@@ -74,7 +88,7 @@ public final class AppInstallerService: Sendable {
 
         // 2. Verify SHA-256 checksum if available
         var didVerifyChecksum = false
-        if verifyChecksums,
+        if verifyChecksums || updatingFolio,
            let checksumAsset,
            let checksumURL = URL(string: checksumAsset.downloadURL) {
             onStage(.verifyingChecksum)
@@ -88,6 +102,8 @@ public final class AppInstallerService: Sendable {
             }
         }
 
+        if updatingFolio && !didVerifyChecksum { throw AppInstallError.checksumUnavailable }
+
         // 3. Extract .zip or mount .dmg and locate .app bundle
         onStage(.extracting)
         let extractedDir = stagingDir.appendingPathComponent("extracted", isDirectory: true)
@@ -96,7 +112,7 @@ public final class AppInstallerService: Sendable {
         let stagedAppURL: URL
         switch asset.kind {
         case .zip:
-            try runCommand("/usr/bin/ditto", arguments: ["-xk", archiveURL.path, extractedDir.path])
+            try Self.runCommand("/usr/bin/ditto", arguments: ["-xk", archiveURL.path, extractedDir.path])
             guard let found = findAppBundle(in: extractedDir) else {
                 throw AppInstallError.appBundleNotFound
             }
@@ -105,18 +121,18 @@ public final class AppInstallerService: Sendable {
         case .dmg:
             let mountDir = stagingDir.appendingPathComponent("mount", isDirectory: true)
             try fm.createDirectory(at: mountDir, withIntermediateDirectories: true)
-            try runCommand(
+            try Self.runCommand(
                 "/usr/bin/hdiutil",
                 arguments: ["attach", archiveURL.path, "-nobrowse", "-quiet", "-readonly", "-mountpoint", mountDir.path]
             )
             defer {
-                _ = try? runCommand("/usr/bin/hdiutil", arguments: ["detach", mountDir.path, "-quiet", "-force"])
+                _ = try? Self.runCommand("/usr/bin/hdiutil", arguments: ["detach", mountDir.path, "-quiet", "-force"])
             }
             guard let mountedApp = findAppBundle(in: mountDir) else {
                 throw AppInstallError.appBundleNotFound
             }
             let copied = extractedDir.appendingPathComponent(mountedApp.lastPathComponent)
-            try runCommand("/usr/bin/ditto", arguments: [mountedApp.path, copied.path])
+            try Self.runCommand("/usr/bin/ditto", arguments: [mountedApp.path, copied.path])
             stagedAppURL = copied
 
         case .checksums:
@@ -125,15 +141,29 @@ public final class AppInstallerService: Sendable {
 
         // 4. Inspect staged bundle metadata
         let scanner = LocalAppScanner()
-        let stagedInfo = scanner.readAppInfo(at: stagedAppURL)
+        guard let stagedInfo = scanner.readAppInfo(at: stagedAppURL) else {
+            throw AppInstallError.appBundleNotFound
+        }
+        onStage(.installing)
+        if updatingFolio, let releaseTag {
+            return try FolioUpdate.replace(
+                staged: stagedAppURL, running: Bundle.main.bundleURL,
+                version: VersionComparator.normalize(releaseTag), clearQuarantine: clearQuarantine
+            )
+        }
         let targetAppName = stagedAppURL.lastPathComponent
         let destAppURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
             .appendingPathComponent(targetAppName)
 
         // 5. Gracefully quit running instances before replacing
-        onStage(.installing)
+        guard stagedInfo.bundleIdentifier?.lowercased() != FolioUpdate.bundleID.lowercased(),
+              targetAppName.lowercased() != "folio.app",
+              destAppURL.resolvingSymlinksInPath() != Bundle.main.bundleURL.resolvingSymlinksInPath(),
+              scanner.readAppInfo(at: destAppURL)?.bundleIdentifier != FolioUpdate.bundleID else {
+            throw AppInstallError.invalidFolio
+        }
         var wasRunning = false
-        if let bundleID = stagedInfo?.bundleIdentifier,
+        if let bundleID = stagedInfo.bundleIdentifier,
            bundleID != Bundle.main.bundleIdentifier {
             wasRunning = await terminateRunningAppIfNeeded(bundleIdentifier: bundleID)
         }
@@ -143,7 +173,7 @@ public final class AppInstallerService: Sendable {
             if fm.fileExists(atPath: destAppURL.path) {
                 try fm.removeItem(at: destAppURL)
             }
-            try runCommand("/usr/bin/ditto", arguments: [stagedAppURL.path, destAppURL.path])
+            try Self.runCommand("/usr/bin/ditto", arguments: [stagedAppURL.path, destAppURL.path])
         } catch {
             throw AppInstallError.installCopyFailed(error.localizedDescription)
         }
@@ -151,7 +181,7 @@ public final class AppInstallerService: Sendable {
         // 7. Clear quarantine extended attributes (`xattr -cr`) for ad-hoc open-source builds
         var didClearQuarantine = false
         if clearQuarantine {
-            if (try? runCommand("/usr/bin/xattr", arguments: ["-cr", destAppURL.path])) != nil {
+            if (try? Self.runCommand("/usr/bin/xattr", arguments: ["-cr", destAppURL.path])) != nil {
                 didClearQuarantine = true
             }
         }
@@ -167,7 +197,7 @@ public final class AppInstallerService: Sendable {
             installedAppPath: destAppURL.path,
             appName: finalInfo?.name ?? destAppURL.deletingPathExtension().lastPathComponent,
             bundleIdentifier: finalInfo?.bundleIdentifier,
-            installedVersion: finalInfo?.version ?? stagedInfo?.version ?? "1.0.0",
+            installedVersion: finalInfo?.version ?? stagedInfo.version,
             verifiedChecksum: didVerifyChecksum,
             clearedQuarantine: didClearQuarantine,
             relaunched: didRelaunch
@@ -178,7 +208,7 @@ public final class AppInstallerService: Sendable {
         var req = URLRequest(url: url)
         req.timeoutInterval = 180
         req.setValue("Folio-macOS", forHTTPHeaderField: "User-Agent")
-        if let token, !token.isEmpty, url.host?.contains("github.com") == true || url.host?.contains("githubusercontent.com") == true {
+        if let token, !token.isEmpty, url.scheme == "https", url.host == "github.com" || url.host == "api.github.com" {
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
 
@@ -193,7 +223,7 @@ public final class AppInstallerService: Sendable {
         var req = URLRequest(url: url)
         req.timeoutInterval = 30
         req.setValue("Folio-macOS", forHTTPHeaderField: "User-Agent")
-        if let token, !token.isEmpty, url.host?.contains("github.com") == true || url.host?.contains("githubusercontent.com") == true {
+        if let token, !token.isEmpty, url.scheme == "https", url.host == "github.com" || url.host == "api.github.com" {
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
         let (data, response) = try await session.data(for: req)
@@ -272,25 +302,20 @@ public final class AppInstallerService: Sendable {
         }
     }
 
-    @discardableResult
-    private func runCommand(_ launchPath: String, arguments: [String]) throws -> String {
+    static func runCommand(_ launchPath: String, arguments: [String]) throws {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: launchPath)
         proc.arguments = arguments
-        let outPipe = Pipe()
         let errPipe = Pipe()
-        proc.standardOutput = outPipe
+        proc.standardOutput = FileHandle.nullDevice
         proc.standardError = errPipe
 
         try proc.run()
-        proc.waitUntilExit()
-
         let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
         if proc.terminationStatus != 0 {
             let errStr = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             throw AppInstallError.extractionFailed(errStr.isEmpty ? "Exit status \(proc.terminationStatus)" : errStr)
         }
-        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        return String(decoding: outData, as: UTF8.self)
     }
 }

@@ -71,6 +71,12 @@ public final class LocalAppScanner: @unchecked Sendable {
 
     /// Matches a tracked GitHub repo against locally installed macOS apps.
     public func matchRepo(_ repo: TrackedRepo, against installedApps: [LocalAppInfo]) -> LocalAppInfo? {
+        if repo.isFolio {
+            if Bundle.main.bundleIdentifier == FolioUpdate.bundleID {
+                return readAppInfo(at: Bundle.main.bundleURL)
+            }
+            return installedApps.first { $0.bundleIdentifier == FolioUpdate.bundleID }
+        }
         if let path = repo.installedAppPath,
            let direct = readAppInfo(at: URL(fileURLWithPath: path)) {
             return direct

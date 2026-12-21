@@ -25,6 +25,10 @@ final class FolioAppDelegate: NSObject, NSApplicationDelegate {
         FolioCoordinator.shared.start()
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        FolioCoordinator.shared.updatingFolio ? .terminateCancel : .terminateNow
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         FolioCoordinator.shared.shutdown()
     }

@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="Folio"
 BUNDLE_ID="com.infinition.Folio"
-VERSION="${VERSION:-1.0.1}"
+VERSION="${VERSION:-1.1.0}"
 DIST_DIR="$ROOT_DIR/dist"
 DIST_APP="$DIST_DIR/${APP_NAME}.app"
 INSTALL_APP="/Applications/${APP_NAME}.app"
@@ -40,7 +40,8 @@ rm -rf "$ICONSET_DIR"
 
 echo "Packaging ${DIST_APP}..."
 rm -rf "$DIST_APP"
-mkdir -p "$DIST_APP/Contents/MacOS"
+mkdir -p "$DIST_APP/Contents/MacOS" "$DIST_APP/Contents/Helpers"
+cp "$(dirname "$BIN_PATH")/FolioRelaunch" "$DIST_APP/Contents/Helpers/"
 mkdir -p "$DIST_APP/Contents/Resources/locales"
 
 cp "$BIN_PATH" "$DIST_APP/Contents/MacOS/${APP_NAME}"
@@ -85,6 +86,7 @@ cat > "$DIST_APP/Contents/Info.plist" <<EOF
 EOF
 
 SIGN_ID="${CODESIGN_IDENTITY:--}"
+codesign --force --sign "$SIGN_ID" --identifier "$BUNDLE_ID.Relaunch" "$DIST_APP/Contents/Helpers/FolioRelaunch"
 codesign --force --deep --sign "$SIGN_ID" --identifier "$BUNDLE_ID" "$DIST_APP"
 
 for arg in "$@"; do
@@ -104,7 +106,7 @@ for arg in "$@"; do
         hdiutil create -volname "Folio" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_OUT" >/dev/null
         rm -rf "$DMG_STAGE"
         ditto -c -k --sequesterRsrc --keepParent "$DIST_APP" "$ZIP_OUT"
-        shasum -a 256 "$DMG_OUT" "$ZIP_OUT" > "$DIST_DIR/checksums-sha256.txt"
+        (cd "$DIST_DIR" && shasum -a 256 "${DMG_OUT##*/}" "${ZIP_OUT##*/}" > checksums-sha256.txt)
         echo "Built DMG: ${DMG_OUT}"
         echo "Built ZIP: ${ZIP_OUT}"
     fi

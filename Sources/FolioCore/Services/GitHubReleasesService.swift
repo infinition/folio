@@ -23,6 +23,7 @@ public enum GitHubReleasesError: Error, Sendable {
 
 extension L10n {
     func message(for error: Error) -> String {
+        if let install = error as? AppInstallError { return installationMessage(install) }
         guard let github = error as? GitHubReleasesError else { return error.localizedDescription }
         switch github {
         case .invalidURL: return t("github.invalid")

@@ -457,8 +457,11 @@ public final class FolioCoordinator: ObservableObject {
 
     // MARK: - One-Click Install & Update
 
+    public var updatingFolio: Bool { activeInstallStageByRepo[GitHubAccount.folioID] != nil }
+
     public func installOrUpdate(_ repo: TrackedRepo) async {
-        guard !isDemoMode, activeInstallStageByRepo[repo.id] == nil else { return }
+        guard !isDemoMode, !updatingFolio, activeInstallStageByRepo[repo.id] == nil,
+              !repo.isFolio || activeInstallStageByRepo.isEmpty else { return }
         guard let asset = repo.latestAsset else {
             statusBanner = FolioBanner(text: L10n.shared.t("install.no_asset", ["repo": repo.displayName]), isError: true)
             return
@@ -476,10 +479,12 @@ public final class FolioCoordinator: ObservableObject {
                 token: token,
                 verifyChecksums: settings.verifyChecksums,
                 clearQuarantine: settings.clearQuarantineOnInstall,
-                relaunchIfRunning: settings.relaunchRunningAppOnUpdate
+                relaunchIfRunning: settings.relaunchRunningAppOnUpdate,
+                repositoryID: repo.id, releaseTag: repo.latestTag
             ) { [weak self] stage in
                 Task { @MainActor in
-                    self?.activeInstallStageByRepo[repoID] = stage
+                    guard let self, self.activeInstallStageByRepo[repoID] != nil else { return }
+                    self.activeInstallStageByRepo[repoID] = stage
                 }
             }
 
@@ -495,6 +500,10 @@ public final class FolioCoordinator: ObservableObject {
             }
 
             activeInstallStageByRepo.removeValue(forKey: repoID)
+            if repo.isFolio {
+                NSApp.terminate(nil)
+                return
+            }
             statusBarController?.updateAppearance()
             statusBanner = FolioBanner(
                 text: L10n.shared.t("install.success", [
@@ -515,10 +524,15 @@ public final class FolioCoordinator: ObservableObject {
     }
 
     public func installAllUpdates() async {
-        let pending = repos.filter(\.hasUpdate)
+        let pending = Self.updateOrder(repos)
         for repo in pending {
             await installOrUpdate(repo)
         }
+    }
+
+    static func updateOrder(_ repos: [TrackedRepo]) -> [TrackedRepo] {
+        let pending = repos.filter(\.hasUpdate)
+        return pending.filter { !$0.isFolio } + pending.filter(\.isFolio)
     }
 
     // MARK: - App Actions
@@ -536,7 +550,7 @@ public final class FolioCoordinator: ObservableObject {
     }
 
     public func closeInstalledApp(_ repo: TrackedRepo) {
-        guard !terminatingRepoIDs.contains(repo.id) else { return }
+        guard !repo.isFolio, repo.installedBundleID != FolioUpdate.bundleID, !terminatingRepoIDs.contains(repo.id) else { return }
         terminatingRepoIDs.insert(repo.id)
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -660,6 +674,7 @@ public final class FolioCoordinator: ObservableObject {
     }
 
     public func quitApplication() {
+        guard !updatingFolio else { return }
         NSApp.terminate(nil)
     }
 

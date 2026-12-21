@@ -120,5 +120,14 @@
   "github.http": "GitHub returned HTTP {code}.",
   "github.invalid_response": "Unexpected GitHub response.",
 
+  "install.missing": "No macOS package found.",
+  "install.download_error": "Download failed.",
+  "install.mismatch": "SHA-256 mismatch. Installation cancelled.",
+  "install.no_checksum": "Could not verify Folio’s SHA-256 checksum.",
+  "install.invalid_folio": "Invalid Folio update. Check the source and version.",
+  "install.extraction": "Package processing failed. {detail}",
+  "install.no_bundle": "No macOS app found in this package.",
+  "install.copy": "Could not install in /Applications. {detail}",
+
   "unit.mb": "MB"
 }

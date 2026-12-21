@@ -108,6 +108,7 @@ public struct FolioPopoverView: View {
                     .frame(width: 24, height: 24)
             }
             .buttonStyle(.borderless)
+            .disabled(coordinator.updatingFolio)
             .help(l10n.t("app.quit"))
         }
         .padding(.horizontal, 14)
@@ -265,6 +266,7 @@ private struct LibraryTabView: View {
                                 onOpenGitHub: { coordinator.openReleasePage(repo) },
                                 onRemove: { coordinator.removeRepo(repo) }
                             )
+                            .disabled(coordinator.updatingFolio || (repo.isFolio && !coordinator.activeInstallStageByRepo.isEmpty))
                         }
                     }
                     .padding(.trailing, 2)
@@ -511,7 +513,7 @@ private struct RepoCardView: View {
                     Button(l10n.t("action.update"), action: onInstallOrUpdate)
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
-                    if isRunning {
+                    if isRunning && !repo.isFolio {
                         Button(role: .destructive, action: onCloseApp) {
                             Image(systemName: "stop.circle.fill")
                                 .font(.system(size: 11, weight: .semibold))
@@ -531,7 +533,7 @@ private struct RepoCardView: View {
                     Button(l10n.t("action.open"), action: onOpenApp)
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                    if isRunning {
+                    if isRunning && !repo.isFolio {
                         Button(l10n.t("action.close"), role: .destructive, action: onCloseApp)
                             .buttonStyle(.bordered)
                             .tint(.red)
@@ -550,7 +552,7 @@ private struct RepoCardView: View {
             Menu {
                 if repo.installedAppPath != nil {
                     Button(l10n.t("action.open"), action: onOpenApp)
-                    if isRunning {
+                    if isRunning && !repo.isFolio {
                         Button(l10n.t("action.close_app"), role: .destructive, action: onCloseApp)
                             .disabled(isTerminating)
                     }
