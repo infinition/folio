@@ -15,8 +15,18 @@ private struct PublicRepository: Decodable {
     let owner: Owner
     struct Owner: Decodable { let login: String }
 
-    // Prioritize likely macOS apps, then visit the rest as quota permits.
+    // Seed the first anonymous batch with known packages. The live repo list remains authoritative.
+    private static let starterRepos: Set<String> = [
+        "aguacate", "albedo", "axolotl", "capybara", "coatpad", "dockdock", "dopamine", "dow",
+        "folio", "headroom", "langolier", "liveframe", "nook", "omni", "opennib", "paradigm-memory",
+        "photodrop", "scriptorium", "sculpt-rs", "tuckbar"
+    ]
+
     var priority: Int {
+        if owner.login.lowercased() == GitHubAccount.builtIn {
+            if name.lowercased() == "folio" { return 4 }
+            if Self.starterRepos.contains(name.lowercased()) { return 3 }
+        }
         let tags = Set(topics ?? [])
         if language == "Swift" || language == "Objective-C" ||
             !tags.isDisjoint(with: ["macos", "appkit", "swiftui", "apple-silicon"]) ||

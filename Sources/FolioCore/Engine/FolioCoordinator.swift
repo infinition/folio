@@ -338,7 +338,7 @@ public final class FolioCoordinator: ObservableObject {
         let task = Task { [releasesService] in
             try await releasesService.discoverPublicApps(
                 account: account, excluding: excluded, includePreReleases: pre,
-                token: token, budget: token == nil ? (explicit ? 45 : 28) : 150
+                token: token, budget: explicit ? (token == nil ? 45 : 150) : 28
             )
         }
         accountScans[account] = task
@@ -386,14 +386,21 @@ public final class FolioCoordinator: ObservableObject {
     public func checkAllUpdates() async {
         guard !isDemoMode, !isCheckingUpdates else { return }
         isCheckingUpdates = true
-        defer { isCheckingUpdates = false }
+        let initialChannel = settings.includePreReleases
+        defer {
+            isCheckingUpdates = false
+            if initialChannel != settings.includePreReleases { Task { await self.checkAllUpdates() } }
+        }
         statusBanner = nil
         rescanLocalApps()
         let token = await resolveTokenOffMain()
         let includePre = settings.includePreReleases
 
         // Merge into the live library so removing a source during a check stays effective.
-        for repo in repos {
+        let oldestFirst = repos.sorted {
+            ($0.lastCheckedAt ?? .distantPast) < ($1.lastCheckedAt ?? .distantPast)
+        }
+        for repo in oldestFirst {
             guard includePre == settings.includePreReleases else { return }
             guard repos.contains(where: { $0.id == repo.id }) else { continue }
             do {
@@ -406,17 +413,23 @@ public final class FolioCoordinator: ObservableObject {
                 }
             } catch GitHubReleasesError.rateLimited {
                 statusBanner = FolioBanner(text: L10n.shared.t("github.quota"), isError: true)
-                break
+                repos = sortRepos(repos)
+                libraryStore.save(repos)
+                statusBarController?.updateAppearance()
+                return
             } catch {
                 if let idx = repos.firstIndex(where: { $0.id == repo.id }) {
                     repos[idx].lastError = L10n.shared.message(for: error)
+                    repos[idx].lastCheckedAt = Date()
                 }
             }
         }
         repos = sortRepos(repos)
         libraryStore.save(repos)
         statusBarController?.updateAppearance()
-        for account in settings.activeAccounts where settings.activeAccounts.contains(account) {
+        let accounts = settings.activeAccounts
+        for account in accounts {
+            guard settings.activeAccounts.contains(account) else { continue }
             await syncAccount(account, explicit: false, token: token)
         }
         lastCheckedAt = Date()
@@ -665,7 +678,7 @@ public final class FolioCoordinator: ObservableObject {
         if intervalChanged && isStarted && !powerMonitor.shouldPause {
             restartCheckTimer()
         }
-        if preReleaseChanged && !repos.isEmpty {
+        if preReleaseChanged {
             // Clear cached ETags when switching pre-release channel
             repos = repos.map { var r = $0; r.eTag = nil; return r }
             libraryStore.save(repos)

@@ -44,13 +44,13 @@ final class FolioAppDelegate: NSObject, NSApplicationDelegate {
 
         let captures: [(String, FolioTab, CGFloat)] = [
             ("popover_library.png", .library, 518),
-            ("popover_discover.png", .discover, 492),
+            ("popover_discover.png", .discover, 400),
             ("popover_settings.png", .settings, 520)
         ]
 
         for (filename, tab, height) in captures {
             let coord = FolioCoordinator.makeDemoCoordinator(tab: tab)
-            let width: CGFloat = 420
+            let width: CGFloat = 448
             let root = FolioPopoverView(coordinator: coord)
                 .frame(width: width, height: height, alignment: .top)
                 .background(Color(red: 0.11, green: 0.12, blue: 0.15))
