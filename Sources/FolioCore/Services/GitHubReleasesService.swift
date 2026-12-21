@@ -35,7 +35,7 @@ public enum GitHubReleasesError: LocalizedError, Sendable {
 /// Official GitHub REST + GraphQL client for checking macOS releases and discovering user repos.
 /// Uses conditional ETag headers (`If-None-Match`) so unchanged releases return 304 without burning rate limit.
 public final class GitHubReleasesService: Sendable {
-    private let session: URLSession
+    let session: URLSession
 
     public init(session: URLSession = .shared) {
         self.session = session
@@ -46,7 +46,8 @@ public final class GitHubReleasesService: Sendable {
         repo: String,
         includePreReleases: Bool,
         eTag: String?,
-        token: String?
+        token: String?,
+        requireMacHint: Bool = false
     ) async throws -> ReleaseFetchResult {
         let endpoint = includePreReleases
             ? "https://api.github.com/repos/\(owner)/\(repo)/releases?per_page=5"
@@ -92,9 +93,13 @@ public final class GitHubReleasesService: Sendable {
             throw GitHubReleasesError.notFound
         }
         if http.statusCode == 401 {
+            if token != nil {
+                return try await fetchLatestRelease(owner: owner, repo: repo, includePreReleases: includePreReleases,
+                                                    eTag: eTag, token: nil, requireMacHint: requireMacHint)
+            }
             throw GitHubReleasesError.unauthorized
         }
-        if http.statusCode == 403 && http.value(forHTTPHeaderField: "X-RateLimit-Remaining") == "0" {
+        if http.statusCode == 429 || (http.statusCode == 403 && http.value(forHTTPHeaderField: "X-RateLimit-Remaining") == "0") {
             throw GitHubReleasesError.rateLimited
         }
         guard (200...299).contains(http.statusCode) else {
@@ -117,7 +122,7 @@ public final class GitHubReleasesService: Sendable {
             releaseDict = dict
         }
 
-        return parseReleaseDictionary(releaseDict, eTag: responseETag)
+        return parseReleaseDictionary(releaseDict, eTag: responseETag, requireMacHint: requireMacHint)
     }
 
     public func fetchViewerLogin(token: String) async throws -> String {
@@ -228,7 +233,7 @@ public final class GitHubReleasesService: Sendable {
                 return RawReleaseAsset(name: name, downloadURL: dl, sizeBytes: size)
             }
 
-            guard let macAsset = ReleaseAssetSelector.selectBestMacAsset(from: rawAssets) else {
+            guard let macAsset = ReleaseAssetSelector.selectBestMacAsset(from: rawAssets, requireMacHint: true) else {
                 continue
             }
             let checksumAsset = ReleaseAssetSelector.selectChecksumAsset(from: rawAssets)
@@ -260,7 +265,7 @@ public final class GitHubReleasesService: Sendable {
         return (login, discovered)
     }
 
-    private func parseReleaseDictionary(_ dict: [String: Any], eTag: String?) -> ReleaseFetchResult {
+    private func parseReleaseDictionary(_ dict: [String: Any], eTag: String?, requireMacHint: Bool) -> ReleaseFetchResult {
         let iso = ISO8601DateFormatter()
         let tag = dict["tag_name"] as? String
         let version = tag.map { VersionComparator.normalize($0) }
@@ -278,7 +283,7 @@ public final class GitHubReleasesService: Sendable {
             return RawReleaseAsset(name: name, downloadURL: dl, sizeBytes: size)
         }
 
-        let macAsset = ReleaseAssetSelector.selectBestMacAsset(from: rawAssets)
+        let macAsset = ReleaseAssetSelector.selectBestMacAsset(from: rawAssets, requireMacHint: requireMacHint)
         let checksumAsset = ReleaseAssetSelector.selectChecksumAsset(from: rawAssets)
 
         return ReleaseFetchResult(

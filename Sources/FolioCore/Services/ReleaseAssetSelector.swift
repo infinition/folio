@@ -28,7 +28,7 @@ public enum HostArchitecture: Equatable, Sendable {
 /// Pure macOS asset selector and SHA-256 checksum parser for GitHub Releases.
 public enum ReleaseAssetSelector {
     private static let nonMacTokens = [
-        "windows", "win32", "win64", "win-", "_win", "linux", "ubuntu",
+        "windows", "win32", "win64", "win-", "win.", "_win", "linux", "ubuntu",
         "debian", "fedora", "appimage", "android", "ios", "tvos", "watchos",
         "freebsd", "openbsd", ".exe", ".msi", ".deb", ".rpm", ".apk", ".ipa"
     ]
@@ -36,11 +36,12 @@ public enum ReleaseAssetSelector {
     private static let armTokens = ["arm64", "aarch64", "apple-silicon", "applesilicon", "m1", "silicon"]
     private static let intelTokens = ["x86_64", "x64", "amd64", "intel"]
     private static let universalTokens = ["universal", "universal2", "fat"]
-    private static let macTokens = ["macos", "darwin", "osx", "mac-", "_mac", ".dmg"]
+    private static let macTokens = ["macos", "darwin", "osx", "mac-", "-mac.", "_mac", ".mac.", ".app.zip", ".dmg"]
 
     public static func selectBestMacAsset(
         from assets: [RawReleaseAsset],
-        hostArch: HostArchitecture = .current
+        hostArch: HostArchitecture = .current,
+        requireMacHint: Bool = false
     ) -> ReleaseAssetInfo? {
         var best: (asset: ReleaseAssetInfo, score: Int)?
 
@@ -59,7 +60,8 @@ public enum ReleaseAssetSelector {
             if lower.contains("dsym") || lower.contains("source") || lower.contains("symbols") {
                 continue
             }
-            if nonMacTokens.contains(where: { lower.contains($0) }) {
+            let platform = lower.replacingOccurrences(of: "darwin", with: "macos")
+            if nonMacTokens.contains(where: { platform.contains($0) }) {
                 continue
             }
 
@@ -68,8 +70,8 @@ public enum ReleaseAssetSelector {
             let isUniversal = universalTokens.contains(where: { lower.contains($0) })
             let isMacNamed = macTokens.contains(where: { lower.contains($0) })
 
-            // Skip bare .zip files that have zero macOS / arch hint when another asset is clearly macOS,
-            // but still score them low if nothing else matches.
+            // A generic ZIP may be a website, plugin, or source archive.
+            if requireMacHint && !isMacNamed { continue }
             var score = 0
             if isMacNamed { score += 40 }
             if kind == .zip { score += 5 } // Fast ditto extraction without hdiutil attach overhead

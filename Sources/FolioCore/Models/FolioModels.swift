@@ -32,6 +32,8 @@ public struct TrackedRepo: Codable, Identifiable, Equatable, Sendable {
     public let owner: String
     public let repo: String
     public var displayName: String
+    /// Nil for individually tracked repositories, including legacy library entries.
+    public var sourceAccount: String?
     public var expectedAppName: String?
     public var installedAppPath: String?
     public var installedBundleID: String?
@@ -205,7 +207,7 @@ public enum VersionComparator {
     private static func split(_ version: String) -> (numbers: [Int], prerelease: String?) {
         let noBuild = version.split(separator: "+", maxSplits: 1).first.map(String.init) ?? version
         let dashParts = noBuild.split(separator: "-", maxSplits: 1)
-        let core = String(dashParts[0])
+        let core = dashParts.first.map(String.init) ?? ""
         let prerelease = dashParts.count > 1 ? String(dashParts[1]) : nil
 
         let numbers = core.split(separator: ".").map { segment -> Int in

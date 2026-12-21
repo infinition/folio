@@ -8,7 +8,14 @@ public struct FolioSettings: Codable, Equatable, Sendable {
     public var verifyChecksums: Bool
     public var includePreReleases: Bool
     public var launchAtLogin: Bool
+    public var includeInfinition: Bool = true
+    public var followedAccounts: [String] = []
+    public var excludedRepoIDs: Set<String> = []
     public var language: AppLanguage
+
+    var activeAccounts: [String] {
+        followedAccounts + (includeInfinition ? [GitHubAccount.builtIn] : [])
+    }
 
     public static let allowedCheckHours = [0, 3, 6, 12, 24]
 
@@ -37,6 +44,7 @@ public struct FolioSettings: Codable, Equatable, Sendable {
         case verifyChecksums
         case includePreReleases
         case launchAtLogin
+        case includeInfinition, followedAccounts, excludedRepoIDs
         case language
     }
 
@@ -49,6 +57,10 @@ public struct FolioSettings: Codable, Equatable, Sendable {
         self.verifyChecksums = try c.decodeIfPresent(Bool.self, forKey: .verifyChecksums) ?? true
         self.includePreReleases = try c.decodeIfPresent(Bool.self, forKey: .includePreReleases) ?? false
         self.launchAtLogin = try c.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? false
+        self.includeInfinition = try c.decodeIfPresent(Bool.self, forKey: .includeInfinition) ?? true
+        let accounts = try c.decodeIfPresent([String].self, forKey: .followedAccounts) ?? []
+        self.followedAccounts = Set(accounts.compactMap(GitHubAccount.parse)).subtracting([GitHubAccount.builtIn]).sorted()
+        self.excludedRepoIDs = try c.decodeIfPresent(Set<String>.self, forKey: .excludedRepoIDs) ?? []
         self.language = try c.decodeIfPresent(AppLanguage.self, forKey: .language) ?? .system
     }
 }
