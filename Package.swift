@@ -19,7 +19,8 @@ let package = Package(
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("Security"),
                 .linkedFramework("CryptoKit"),
-                .linkedFramework("ServiceManagement")
+                .linkedFramework("ServiceManagement"),
+                .linkedLibrary("sqlite3")
             ]
         ),
         .executableTarget(

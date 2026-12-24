@@ -30,6 +30,8 @@ public struct FolioPopoverView: View {
                     LibraryTabView(coordinator: coordinator, l10n: l10n)
                 case .discover:
                     DiscoverTabView(coordinator: coordinator, l10n: l10n)
+                case .permissions:
+                    PermissionsTabView(coordinator: coordinator, l10n: l10n)
                 case .settings:
                     SettingsTabView(coordinator: coordinator, l10n: l10n)
                 }
@@ -133,6 +135,7 @@ public struct FolioPopoverView: View {
         HStack(spacing: 4) {
             tabButton(.library, icon: "square.grid.2x2", title: l10n.t("tab.library"), badge: coordinator.updatesAvailableCount)
             tabButton(.discover, icon: "sparkle.magnifyingglass", title: l10n.t("tab.discover"), badge: 0)
+            tabButton(.permissions, icon: "lock.shield", title: l10n.t("tab.permissions"), badge: 0)
             tabButton(.settings, icon: "gearshape", title: l10n.t("tab.settings"), badge: 0)
         }
         .padding(3)
@@ -913,7 +916,7 @@ private struct SettingsTabView: View {
     }
 }
 
-private struct BannerPill: View {
+struct BannerPill: View {
     let banner: FolioBanner
 
     var body: some View {

@@ -45,6 +45,7 @@ final class FolioAppDelegate: NSObject, NSApplicationDelegate {
         let captures: [(String, FolioTab, CGFloat)] = [
             ("popover_library.png", .library, 518),
             ("popover_discover.png", .discover, 400),
+            ("popover_permissions.png", .permissions, 604),
             ("popover_settings.png", .settings, 520)
         ]
 

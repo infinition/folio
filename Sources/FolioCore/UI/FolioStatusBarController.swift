@@ -174,6 +174,10 @@ public final class FolioStatusBarController: NSObject, NSPopoverDelegate, NSMenu
         discoverItem.target = self
         menu.addItem(discoverItem)
 
+        let permissionsItem = NSMenuItem(title: l10n.t("tab.permissions"), action: #selector(menuOpenPermissions), keyEquivalent: "")
+        permissionsItem.target = self
+        menu.addItem(permissionsItem)
+
         let settingsItem = NSMenuItem(title: l10n.t("tab.settings"), action: #selector(menuOpenSettings), keyEquivalent: ",")
         settingsItem.target = self
         menu.addItem(settingsItem)
@@ -195,6 +199,7 @@ public final class FolioStatusBarController: NSObject, NSPopoverDelegate, NSMenu
 
     @objc private func menuOpenLibrary() { openPopover(selecting: .library) }
     @objc private func menuOpenDiscover() { openPopover(selecting: .discover) }
+    @objc private func menuOpenPermissions() { openPopover(selecting: .permissions) }
     @objc private func menuOpenSettings() { openPopover(selecting: .settings) }
     @objc private func menuCheckUpdates() { Task { await coordinator.checkAllUpdates() } }
     @objc private func menuUpdateAll() { Task { await coordinator.installAllUpdates() } }

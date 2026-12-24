@@ -7,6 +7,7 @@ import ServiceManagement
 public enum FolioTab: String, CaseIterable, Sendable {
     case library
     case discover
+    case permissions
     case settings
 }
 
@@ -48,6 +49,11 @@ public final class FolioCoordinator: ObservableObject {
     @Published public private(set) var selfFootprintBytes: UInt64 = 0
     @Published public var statusBanner: FolioBanner?
     @Published public var authBanner: FolioBanner?
+    @Published public private(set) var permissionApps: [AppPrivacyPermission] = []
+    @Published public private(set) var isPermissionsDatabaseReadable: Bool = true
+    @Published public private(set) var isLoadingPermissions: Bool = false
+    @Published public private(set) var resettingPermissionKeys: Set<String> = []
+    @Published public var permissionsBanner: FolioBanner?
 
     private let settingsStore: SettingsStore
     private let libraryStore: LibraryStore
@@ -56,6 +62,7 @@ public final class FolioCoordinator: ObservableObject {
     private let installerService: AppInstallerService
     private let appScanner: LocalAppScanner
     private let runningAppController: any RunningAppControlling
+    private let permissionService: PrivacyPermissionService
     private let powerMonitor: PowerStateMonitor
     private let isDemoMode: Bool
 
@@ -75,6 +82,7 @@ public final class FolioCoordinator: ObservableObject {
         installerService: AppInstallerService = AppInstallerService(),
         appScanner: LocalAppScanner = LocalAppScanner(),
         runningAppController: any RunningAppControlling = WorkspaceRunningAppController(),
+        permissionService: PrivacyPermissionService = PrivacyPermissionService(),
         isDemoMode: Bool = false
     ) {
         self.settingsStore = settingsStore
@@ -84,6 +92,7 @@ public final class FolioCoordinator: ObservableObject {
         self.installerService = installerService
         self.appScanner = appScanner
         self.runningAppController = runningAppController
+        self.permissionService = permissionService
         self.powerMonitor = PowerStateMonitor()
         self.isDemoMode = isDemoMode
 
@@ -170,8 +179,10 @@ public final class FolioCoordinator: ObservableObject {
             startPopoverRefreshTimer()
         } else {
             stopPopoverRefreshTimer()
-            // Release discovered list when popover closes to keep resting footprint minimal.
+            // Release discovered and permission lists when popover closes to keep resting footprint minimal.
             discoveredRepos = []
+            permissionApps = []
+            permissionsBanner = nil
         }
     }
 
@@ -466,6 +477,125 @@ public final class FolioCoordinator: ObservableObject {
         }
 
         isDiscovering = false
+    }
+
+    // MARK: - Privacy Permissions
+
+    public func refreshPermissions() {
+        guard !isDemoMode, isPopoverOpen, !isLoadingPermissions else { return }
+        isLoadingPermissions = true
+        let service = permissionService
+        Task { @MainActor [weak self] in
+            let outcome = await Task.detached(priority: .userInitiated) {
+                service.loadApps()
+            }.value
+            guard let self else { return }
+            let enriched = outcome.apps.map { self.enrichPermissionApp($0) }
+            self.permissionApps = enriched.sorted {
+                $0.appName.localizedCaseInsensitiveCompare($1.appName) == .orderedAscending
+            }
+            self.isPermissionsDatabaseReadable = outcome.isDatabaseReadable
+            self.isLoadingPermissions = false
+        }
+    }
+
+    public func resetPermissions(for app: AppPrivacyPermission, category: PrivacyPermissionCategory? = nil) {
+        guard !isDemoMode else { return }
+        let key = "\(app.bundleID)|\(category?.id ?? "All")"
+        runPermissionReset(bundleID: app.bundleID, appName: app.appName, category: category, key: key)
+    }
+
+    public func resetPermissionsManually(bundleID: String) {
+        guard !isDemoMode else { return }
+        let trimmed = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard PrivacyPermissionService.isValidBundleIdentifier(trimmed) else {
+            permissionsBanner = FolioBanner(text: L10n.shared.t("permissions.invalid_bundle"), isError: true)
+            return
+        }
+        runPermissionReset(
+            bundleID: trimmed,
+            appName: permissionAppName(forBundleID: trimmed) ?? trimmed,
+            category: nil,
+            key: "\(trimmed)|All"
+        )
+    }
+
+    public func openFullDiskAccessSettings() {
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    private func runPermissionReset(
+        bundleID: String,
+        appName: String,
+        category: PrivacyPermissionCategory?,
+        key: String
+    ) {
+        guard !resettingPermissionKeys.contains(key) else { return }
+        resettingPermissionKeys.insert(key)
+        permissionsBanner = nil
+        let service = permissionService
+        let tccutilService = category?.tccutilService
+        Task { @MainActor [weak self] in
+            let outcome = await Task.detached(priority: .userInitiated) {
+                service.reset(service: tccutilService, bundleID: bundleID)
+            }.value
+            guard let self else { return }
+            self.resettingPermissionKeys.remove(key)
+            if outcome.succeeded {
+                if let category {
+                    self.permissionsBanner = FolioBanner(text: L10n.shared.t("permissions.reset_category_done", [
+                        "app": appName,
+                        "category": category.title(L10n.shared)
+                    ]))
+                } else {
+                    self.permissionsBanner = FolioBanner(text: L10n.shared.t("permissions.reset_all_done", [
+                        "app": appName
+                    ]))
+                }
+                if self.isPopoverOpen {
+                    self.refreshPermissions()
+                }
+            } else {
+                self.permissionsBanner = FolioBanner(text: L10n.shared.t("permissions.reset_failed", [
+                    "app": appName,
+                    "error": outcome.message
+                ]), isError: true)
+            }
+        }
+    }
+
+    private func enrichPermissionApp(_ app: AppPrivacyPermission) -> AppPrivacyPermission {
+        var enriched = app
+        if let name = permissionAppName(forBundleID: app.bundleID) {
+            enriched.appName = name
+        }
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: app.bundleID) {
+            enriched.appPath = url.path
+        } else if let tracked = repos.first(where: {
+            $0.installedBundleID?.caseInsensitiveCompare(app.bundleID) == .orderedSame
+        }) {
+            enriched.appPath = tracked.installedAppPath
+            if !tracked.displayName.isEmpty {
+                enriched.appName = tracked.displayName
+            }
+        }
+        return enriched
+    }
+
+    private func permissionAppName(forBundleID bundleID: String) -> String? {
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+            if let info = appScanner.readAppInfo(at: url), !info.name.isEmpty {
+                return info.name
+            }
+            return url.deletingPathExtension().lastPathComponent
+        }
+        if let tracked = repos.first(where: {
+            $0.installedBundleID?.caseInsensitiveCompare(bundleID) == .orderedSame
+        }) {
+            return tracked.displayName
+        }
+        return nil
     }
 
     // MARK: - One-Click Install & Update
@@ -883,6 +1013,50 @@ public final class FolioCoordinator: ObservableObject {
                 installedVersion: "1.2.0"
             )
         ]
+
+        func permissionCategory(_ service: String) -> PrivacyPermissionCategory {
+            PrivacyPermissionCatalog.category(forService: "kTCCService\(service)")
+        }
+        coord.permissionApps = [
+            AppPrivacyPermission(
+                bundleID: "com.devuser.Headroom",
+                appName: "Headroom",
+                appPath: "/Applications/Headroom.app",
+                categories: [
+                    PrivacyCategoryGrant(category: permissionCategory("Accessibility"), granted: true),
+                    PrivacyCategoryGrant(category: permissionCategory("ScreenCapture"), granted: false)
+                ]
+            ),
+            AppPrivacyPermission(
+                bundleID: "com.devuser.TuckBar",
+                appName: "TuckBar",
+                appPath: "/Applications/TuckBar.app",
+                categories: [
+                    PrivacyCategoryGrant(category: permissionCategory("Accessibility"), granted: true),
+                    PrivacyCategoryGrant(category: permissionCategory("ListenEvent"), granted: true),
+                    PrivacyCategoryGrant(category: permissionCategory("SystemPolicyAllFiles"), granted: true)
+                ]
+            ),
+            AppPrivacyPermission(
+                bundleID: "com.devuser.Nook",
+                appName: "Nook",
+                appPath: "/Applications/Nook.app",
+                categories: [
+                    PrivacyCategoryGrant(category: permissionCategory("ScreenCapture"), granted: true)
+                ]
+            ),
+            AppPrivacyPermission(
+                bundleID: "com.community.QuickClip",
+                appName: "QuickClip",
+                appPath: nil,
+                categories: [
+                    PrivacyCategoryGrant(category: permissionCategory("Camera"), granted: false),
+                    PrivacyCategoryGrant(category: permissionCategory("Microphone"), granted: true),
+                    PrivacyCategoryGrant(category: permissionCategory("Photos"), granted: true)
+                ]
+            )
+        ]
+        coord.isPermissionsDatabaseReadable = true
 
         return coord
     }
